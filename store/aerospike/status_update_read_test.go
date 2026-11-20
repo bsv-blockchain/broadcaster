@@ -86,7 +86,7 @@ func TestMinedWritePrevOmitsRawTx(t *testing.T) {
 		"status": "SEEN_ON_NETWORK",
 		"raw_tx": []byte{0x01, 0x02},
 	}}
-	_, prev, ok := minedWrite(rec, "txid", "hash", 10, time.Now())
+	_, prev, ok := minedWrite(rec, "txid", "hash", 10, time.Now(), false)
 	if !ok || prev == nil {
 		t.Fatalf("minedWrite ok=%v prev=%v", ok, prev)
 	}

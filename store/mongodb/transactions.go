@@ -738,10 +738,13 @@ func blockRewritePipeline(newStatus models.Status, clearBlock bool, now time.Tim
 }
 
 // SetMinedByTxIDs implements store.Store: one guarded findAndModify per
-// txid, in parallel. Unknown txids and IMMUTABLE rows produce no entry.
+// txid, in parallel. Unknown txids and IMMUTABLE rows produce no entry, and
+// with onlyChanged neither do rows already MINED on this block and height
+// (the guard is in the filter, so it is evaluated against the row at write
+// time).
 // Results keep input order; on error the rows written so far are returned
 // with it, like the Postgres backend's partial RETURNING scan.
-func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
+func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
 	if len(txids) == 0 {
 		return nil, nil, nil
 	}
@@ -752,15 +755,24 @@ func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeig
 	uniq := dedupe(txids)
 	update := minedPipeline(blockHash, blockHeight, now)
 	notImmutable := doc(kv(opNe, string(models.StatusImmutable)))
+	var notMinedHere bson.D
+	if onlyChanged {
+		notMinedHere = doc(kv("$nor", bson.A{doc(
+			kv(fStatus, string(models.StatusMined)),
+			kv(fBlockHash, blockHash),
+			kv(fBlockHeight, heightToInt64(blockHeight)),
+		)}))
+	}
 	slots := make([]*models.TransactionStatus, len(uniq))
 	loopErr := forEach(ctx, len(uniq), s.rowConcurrency, func(i int) error {
 		octx, cancel := s.opCtx(ctx)
 		defer cancel()
 		var before txDoc
-		err := s.tx.FindOneAndUpdate(octx, doc(kv(fID, uniq[i]), kv(fStatus, notImmutable)), update,
+		filter := append(doc(kv(fID, uniq[i]), kv(fStatus, notImmutable)), notMinedHere...)
+		err := s.tx.FindOneAndUpdate(octx, filter, update,
 			options.FindOneAndUpdate().SetReturnDocument(options.Before).SetProjection(projPreimage)).Decode(&before)
 		if errors.Is(err, mongo.ErrNoDocuments) {
-			return nil // unknown txid or IMMUTABLE: silently skipped
+			return nil // unknown txid, IMMUTABLE, or (onlyChanged) already mined here: silently skipped
 		}
 		if err != nil {
 			return fmt.Errorf("set mined %s: %w", uniq[i], err)

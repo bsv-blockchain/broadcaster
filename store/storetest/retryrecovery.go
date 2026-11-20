@@ -19,7 +19,7 @@ type RetryRecoveryBackend interface {
 	GetStatus(ctx context.Context, txid string) (*models.TransactionStatus, error)
 	SetPendingRetryFields(ctx context.Context, txid string, rawTx []byte, nextRetryAt time.Time, lastReason string) error
 	GetReadyRetries(ctx context.Context, now time.Time, limit int) ([]*store.PendingRetry, error)
-	SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error)
+	SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error)
 	// StoredRetryReason reads the row's persisted retry_reason straight from
 	// the backend ("" when absent). No store read path exposes it outside the
 	// ready-retry queue, and that queue excludes a recovered row whether or
@@ -145,7 +145,7 @@ func RunRetryRecoverySuite(t *testing.T, newBackend func(t *testing.T) RetryReco
 	t.Run("mined clears the park", func(t *testing.T) {
 		txid := newTxid(0xa3)
 		park(t, txid)
-		if _, _, err := b.SetMinedByTxIDs(ctx, fmt.Sprintf("%064x", base), 10, []string{txid}); err != nil {
+		if _, _, err := b.SetMinedByTxIDs(ctx, fmt.Sprintf("%064x", base), 10, []string{txid}, false); err != nil {
 			t.Fatalf("mine: %v", err)
 		}
 		assertCleared(t, "MINED", txid, models.StatusMined, "")
