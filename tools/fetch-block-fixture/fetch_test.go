@@ -43,6 +43,15 @@ type wocServer struct {
 	bulkCalls   atomic.Int32      // number of POST /txs/hex requests served
 }
 
+// writeJSON encodes v as the response body, failing the test if encoding fails.
+// It reports with t.Errorf (not Fatal) because handlers run off the test goroutine.
+func writeJSON(t *testing.T, w http.ResponseWriter, v any) {
+	t.Helper()
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Errorf("encode JSON response: %v", err)
+	}
+}
+
 func newWOCServer(t *testing.T) *wocServer {
 	t.Helper()
 	ws := &wocServer{rawByTxID: map[string]string{}}
@@ -56,7 +65,7 @@ func newWOCServer(t *testing.T) *wocServer {
 				http.Error(w, "no such page", http.StatusNotFound)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(ws.blockPages[n-1])
+			writeJSON(t, w, ws.blockPages[n-1])
 		case r.Method == http.MethodGet && strings.Contains(path, "/block/hash/"):
 			resp := map[string]any{"tx": ws.blockInline}
 			if len(ws.blockPages) > 0 {
@@ -66,7 +75,7 @@ func newWOCServer(t *testing.T) *wocServer {
 				}
 				resp["pages"] = map[string]any{"uri": uris}
 			}
-			_ = json.NewEncoder(w).Encode(resp)
+			writeJSON(t, w, resp)
 		case r.Method == http.MethodPost && strings.HasSuffix(path, "/txs/hex"):
 			ws.bulkCalls.Add(1)
 			var req struct {
@@ -79,7 +88,7 @@ func newWOCServer(t *testing.T) *wocServer {
 					out = append(out, map[string]string{"txid": id, "hex": h})
 				}
 			}
-			_ = json.NewEncoder(w).Encode(out)
+			writeJSON(t, w, out)
 		default:
 			http.Error(w, "unexpected path: "+path, http.StatusNotFound)
 		}
@@ -357,7 +366,7 @@ func Test429Retry(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"tx": []string{"a", "b"}})
+		writeJSON(t, w, map[string]any{"tx": []string{"a", "b"}})
 	}))
 	defer srv.Close()
 
