@@ -290,11 +290,13 @@ func clampMinerTag(tag string) string {
 func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
 // mergeBlockReports joins the windows that several upstream nodes reported.
-// For each height it keeps the block hash that the most nodes reported (the
-// lower hash on a tie, for a stable result). A height is kept only when a
-// majority of the nodes that answered report that same hash, so one node on
-// a wrong chain, or one that invents heights above the tip, cannot change
-// the window. It returns the highest window heights, highest first.
+// For each height it keeps the block (hash and miner tag) that the most nodes
+// reported (the lower hash, then the lower tag, on a tie, for a stable
+// result). A height is kept only when a majority of the nodes that answered
+// report that same hash and tag, so one node on a wrong chain, one that
+// invents heights above the tip, or one that relabels the miner of a block it
+// agrees on, cannot change the window. It returns the highest window heights,
+// highest first.
 func mergeBlockReports(reports [][]recentBlock, window int) []recentBlock {
 	type vote struct {
 		block recentBlock
@@ -321,10 +323,14 @@ func mergeBlockReports(reports [][]recentBlock, window int) []recentBlock {
 				hv = make(map[string]*vote)
 				byHeight[b.Height] = hv
 			}
-			if v, ok := hv[b.Hash]; ok {
+			// The tag is part of the vote: it decides which miner the block
+			// counts for. clampMinerTag strips control characters, so the NUL
+			// separator cannot occur in either part.
+			key := b.Hash + "\x00" + b.Miner
+			if v, ok := hv[key]; ok {
 				v.count++
 			} else {
-				hv[b.Hash] = &vote{block: b, count: 1}
+				hv[key] = &vote{block: b, count: 1}
 			}
 		}
 	}
@@ -333,7 +339,9 @@ func mergeBlockReports(reports [][]recentBlock, window int) []recentBlock {
 	for _, hv := range byHeight {
 		var best *vote
 		for _, v := range hv {
-			if best == nil || v.count > best.count || (v.count == best.count && v.block.Hash < best.block.Hash) {
+			if best == nil || v.count > best.count ||
+				(v.count == best.count && (v.block.Hash < best.block.Hash ||
+					(v.block.Hash == best.block.Hash && v.block.Miner < best.block.Miner))) {
 				best = v
 			}
 		}
