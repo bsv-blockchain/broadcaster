@@ -1528,8 +1528,9 @@ type ValidatorConfig struct {
 // tag of each, from the GET /lastblocks endpoint of its upstream Teranodes. It
 // links each miner to the upstream nodes that the miner operates, then reports
 // the lowest fee rate accepted by the miners of ThresholdPercent of those
-// blocks. The link is a heuristic (the miner tag found in the node URL host)
-// unless the operator states it in Miners.
+// blocks. The link is a heuristic (the miner tag equals the owner label of
+// the node URL host) unless the operator states it in Miners. Only Miners is
+// trusted: node announcements are unauthenticated.
 type MinerQuorumConfig struct {
 	// Disabled removes the upstream section from GET /policy and stops the
 	// lastblocks reads. Default false.

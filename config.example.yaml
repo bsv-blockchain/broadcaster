@@ -272,8 +272,10 @@ health:
 #   # miners of threshold_percent of the last window_blocks blocks accept.
 #   # Block miners come from the upstream GET /lastblocks endpoint, read at
 #   # most once per blocks_refresh_ms. A miner is linked to a node when its
-#   # coinbase tag (e.g. /TAAL/ -> "taal") appears in the node URL host, or
-#   # through an explicit entry in miners. Intake enforcement is unchanged.
+#   # coinbase tag (e.g. /TAAL/ -> "taal") equals the owner label of the node
+#   # URL host (teranode-eu-1.taal.com -> "taal"), or through an entry in
+#   # miners. Only miners entries are trusted: announcements are
+#   # unauthenticated. Intake enforcement is unchanged.
 #   # miner_quorum:
 #   #   disabled: false
 #   #   window_blocks: 100

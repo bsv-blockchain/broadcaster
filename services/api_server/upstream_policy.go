@@ -22,6 +22,9 @@ const (
 	// asks. More than one lets the merge outvote a single node that reports
 	// a wrong chain; three bounds the load on the upstream fleet.
 	lastBlocksSources = 3
+	// lastBlocksMaxAttempts bounds how far down the healthy endpoint list one
+	// read goes when endpoints fail.
+	lastBlocksMaxAttempts = 9
 	// lastBlocksTimeout bounds one lastblocks request.
 	lastBlocksTimeout = 5 * time.Second
 	// lastBlocksMaxBody caps a lastblocks response. 100 blocks of JSON are
@@ -31,7 +34,7 @@ const (
 	// and goes into every /policy response.
 	maxMinerTagLen = 64
 	// upstreamSnapshotTimeout bounds one snapshot build.
-	upstreamSnapshotTimeout = 15 * time.Second
+	upstreamSnapshotTimeout = 30 * time.Second
 )
 
 // lastBlocksHTTPClient reads the upstream lastblocks endpoint. The per-call
@@ -174,29 +177,39 @@ func (s *Server) recentBlockWindow(ctx context.Context) []recentBlock {
 	if s.teranode != nil {
 		endpoints = s.teranode.GetHealthyEndpoints()
 	}
-	if len(endpoints) > lastBlocksSources {
-		endpoints = endpoints[:lastBlocksSources]
-	}
-	if len(endpoints) == 0 {
-		return c.blocks
+	if len(endpoints) > lastBlocksMaxAttempts {
+		endpoints = endpoints[:lastBlocksMaxAttempts]
 	}
 
+	// Ask lastBlocksSources endpoints at a time, and move down the list
+	// only while fewer than lastBlocksSources have answered, so a few dead
+	// nodes at the head of the list do not leave the window empty.
 	window := s.minerQuorumWindow()
-	reports := make([][]recentBlock, len(endpoints))
-	var wg sync.WaitGroup
-	for i, ep := range endpoints {
-		wg.Add(1)
-		go func(i int, ep string) {
-			defer wg.Done()
-			blocks, err := fetchLastBlocks(ctx, ep, window)
-			if err != nil {
-				s.logger.Debug("lastblocks read failed", zap.String("url", ep), zap.Error(err))
-				return
+	var reports [][]recentBlock
+	for start := 0; start < len(endpoints) && len(reports) < lastBlocksSources; {
+		end := min(start+lastBlocksSources-len(reports), len(endpoints))
+		batch := make([][]recentBlock, end-start)
+		var wg sync.WaitGroup
+		for i, ep := range endpoints[start:end] {
+			wg.Add(1)
+			go func(i int, ep string) {
+				defer wg.Done()
+				blocks, err := fetchLastBlocks(ctx, ep, window)
+				if err != nil {
+					s.logger.Debug("lastblocks read failed", zap.String("url", ep), zap.Error(err))
+					return
+				}
+				batch[i] = blocks
+			}(i, ep)
+		}
+		wg.Wait()
+		for _, b := range batch {
+			if len(b) > 0 {
+				reports = append(reports, b)
 			}
-			reports[i] = blocks
-		}(i, ep)
+		}
+		start = end
 	}
-	wg.Wait()
 
 	merged := mergeBlockReports(reports, window)
 	if len(merged) == 0 {

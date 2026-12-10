@@ -461,8 +461,11 @@ type UpstreamPolicy struct {
 // UpstreamNodePolicy is the policy that one upstream Teranode advertised in
 // its node_status announcement.
 type UpstreamNodePolicy struct {
-	URL      string    `json:"url"`
-	Source   string    `json:"source"` // "configured" or "discovered"
+	URL    string `json:"url"`
+	Source string `json:"source"` // "configured" or "discovered"
+	// LastSeen is when the endpoint registry last refreshed this endpoint:
+	// its last node_status announcement, or for a configured URL possibly
+	// the last process start. The policy itself can be older than that.
 	LastSeen time.Time `json:"lastSeen"`
 	// Miner is the coinbase miner tag linked to this node, or empty when no
 	// recent block miner is linked to it.
