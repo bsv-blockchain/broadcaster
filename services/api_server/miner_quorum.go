@@ -1,9 +1,12 @@
 package api_server
 
 import (
+	"net"
 	"net/url"
 	"sort"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 
 	"github.com/bsv-blockchain/broadcaster/config"
 	"github.com/bsv-blockchain/broadcaster/models"
@@ -25,19 +28,28 @@ type recentBlock struct {
 	Miner  string
 }
 
+// genericMinerKeys are tags that name software, not an operator. Teranode's
+// default coinbase text is "/teranode/", so without this list every node
+// whose host contains "teranode" would link to that miner.
+var genericMinerKeys = map[string]bool{
+	"teranode":  true,
+	"svnode":    true,
+	"bitcoinsv": true,
+}
+
 // minerKey reduces a coinbase miner tag to a comparable token. Teranode
 // reports the tag as the coinbase text cut after the second slash, so the
-// common forms are "/TAAL/" and "/GorillaPool.com/". The key is lowercase,
-// without slashes, without a domain suffix, and holds only [a-z0-9]:
-// "/TAAL/" -> "taal", "/GorillaPool.com/" -> "gorillapool".
+// common forms are "/TAAL/", "/GorillaPool.com/" and, from Teranode's
+// operator settings, "/<clientName>-euw/". The key is lowercase, cut at the
+// first '/', '.' or '-', and holds only [a-z0-9]: "/TAAL/" -> "taal",
+// "/GorillaPool.com/" -> "gorillapool", "/bsva-euw/" -> "bsva".
 func minerKey(tag string) string {
 	t := strings.ToLower(strings.TrimSpace(tag))
 	t = strings.TrimLeft(t, "/ ")
-	if i := strings.IndexByte(t, '/'); i >= 0 {
+	if i := strings.IndexAny(t, "/.-"); i > 0 {
 		t = t[:i]
-	}
-	if i := strings.IndexByte(t, '.'); i > 0 {
-		t = t[:i]
+	} else if i == 0 {
+		t = ""
 	}
 	return alnumOnly(t)
 }
@@ -54,15 +66,33 @@ func alnumOnly(s string) string {
 	return b.String()
 }
 
-// hostKey returns the lowercase host of rawURL with only [a-z0-9] kept, so
-// "https://teranode-eu-1.taal.com/api/v1" gives "teranodeeu1taalcom". An
-// unparseable URL gives "".
-func hostKey(rawURL string) string {
+// hostOwnerKeys returns the tokens that name the owner of rawURL's host:
+// the registrable label (the label just left of the public suffix), and the
+// first '-' part of it. "https://teranode-eu-1.taal.com/api/v1" gives
+// ["taal"]; "https://tn-3.bsva-ovh.io" gives ["bsvaovh", "bsva"].
+// A subdomain never counts, so "taal.evil.example" gives only ["evil"].
+func hostOwnerKeys(rawURL string) []string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
-		return ""
+		return nil
 	}
-	return alnumOnly(strings.ToLower(u.Hostname()))
+	host := strings.ToLower(u.Hostname())
+	if host == "" || net.ParseIP(host) != nil {
+		return nil
+	}
+	etld1, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return nil
+	}
+	label := etld1
+	if i := strings.IndexByte(label, '.'); i > 0 {
+		label = label[:i]
+	}
+	keys := []string{alnumOnly(label)}
+	if i := strings.IndexByte(label, '-'); i > 0 {
+		keys = append(keys, alnumOnly(label[:i]))
+	}
+	return keys
 }
 
 // minerAggregate collects one miner's blocks and linked nodes.
@@ -76,8 +106,13 @@ type minerAggregate struct {
 }
 
 // nodeLinksToMiner reports whether the upstream node at nodeURL belongs to
-// the miner with key. An explicit mapping wins; else the key must appear in
-// the URL host.
+// the miner with key. An explicit mapping wins. Else the key must equal the
+// owner label of the URL host (see hostOwnerKeys), and must be long enough
+// and not a generic software tag.
+//
+// The automatic link is a heuristic on unauthenticated input: anyone can
+// register a domain that reads like a miner's name. Only an operator
+// mapping is trusted.
 func nodeLinksToMiner(key, nodeURL string, mappings []config.MinerNodeMapping) bool {
 	lowerURL := strings.ToLower(nodeURL)
 	for _, m := range mappings {
@@ -91,10 +126,15 @@ func nodeLinksToMiner(key, nodeURL string, mappings []config.MinerNodeMapping) b
 			}
 		}
 	}
-	if len(key) < minMinerKeyLen {
+	if len(key) < minMinerKeyLen || genericMinerKeys[key] {
 		return false
 	}
-	return strings.Contains(hostKey(nodeURL), key)
+	for _, k := range hostOwnerKeys(nodeURL) {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // computeMinerQuorum finds the lowest fee rate that the miners of
@@ -106,9 +146,9 @@ func nodeLinksToMiner(key, nodeURL string, mappings []config.MinerNodeMapping) b
 // node count in the denominator but never toward the threshold: the result
 // does not assume anything about a miner whose policy is unknown.
 //
-// When those known miners cannot reach the threshold, the function falls
-// back to the rate that thresholdPercent of the upstream nodes accept, and
-// sets Basis to say so. It also returns the miner tag linked to each node
+// When those known miners cannot reach the threshold, or fewer than half
+// of windowBlocks were observed, the function falls back to the rate that
+// thresholdPercent of the upstream nodes accept, and sets Basis to say so. It also returns the miner tag linked to each node
 // URL, for the nodes array.
 //
 // nodes must hold only entries with a non-zero MiningFee.Bytes.
@@ -189,7 +229,16 @@ func computeMinerQuorum(blocks []recentBlock, nodes []models.UpstreamNodePolicy,
 		q.Miners = append(q.Miners, share)
 	}
 
-	fee, basis, ok := blockQuorumFee(order, len(blocks), thresholdPercent)
+	var (
+		fee   uint64
+		basis string
+		ok    bool
+	)
+	// A window much thinner than configured (a capped or lagging upstream,
+	// or a split vote) is too little evidence for a "blocks" result.
+	if len(blocks)*2 >= windowBlocks {
+		fee, basis, ok = blockQuorumFee(order, len(blocks), thresholdPercent)
+	}
 	if !ok {
 		fee, basis, ok = nodeQuorumFee(nodeFee, thresholdPercent)
 	}

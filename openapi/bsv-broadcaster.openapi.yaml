@@ -176,8 +176,10 @@ paths:
           `policy.miningFee`.
 
         A miner is linked to a node when its coinbase tag (for example
-        `/TAAL/` gives `taal`) appears in the node URL host, or through the
-        operator setting `validator.miner_quorum.miners`. Blocks whose miner
+        `/TAAL/` gives `taal`) equals the owner label of the node URL host
+        (`teranode-eu-1.taal.com` gives `taal`), or through the operator
+        setting `validator.miner_quorum.miners`. Only the operator setting is
+        trusted: node announcements are unauthenticated. Blocks whose miner
         has no linked node count against the 51%. `upstream` is absent until
         the first snapshot after start-up, and when the operator disables it.
       responses:
@@ -1728,6 +1730,10 @@ components:
         lastSeen:
           type: string
           format: date-time
+          description: >-
+            When the endpoint registry last refreshed this endpoint: its last
+            node_status announcement, or for a configured URL possibly the
+            last process start. The policy itself can be older.
         miner:
           type: string
           description: Coinbase miner tag linked to this node. Absent when no recent miner links to it.

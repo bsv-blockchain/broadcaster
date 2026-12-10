@@ -40,8 +40,11 @@ func TestMinerKey(t *testing.T) {
 		"/GorillaPool.com/": "gorillapool",
 		"  /qdlnk/ ":        "qdlnk",
 		"/SA100/extra":      "sa100",
+		"/bsva-euw/":        "bsva",
+		"/teranode/":        "teranode",
 		"":                  "",
 		"///":               "",
+		"-x/":               "",
 		"Mined by AntPool":  "minedbyantpool",
 	}
 	for in, want := range cases {
@@ -60,10 +63,16 @@ func TestNodeLinksToMiner(t *testing.T) {
 		{"taal", "https://teranode-eu-1.taal.com/api/v1", true},
 		{"gorillapool", "https://tn.gorillapool.io/api/v1", true},
 		{"taal", "https://tn.gorillapool.io/api/v1", false},
-		{"bt", "https://bt-node.example/api/v1", false},    // key below minMinerKeyLen
-		{"antpool", "https://TN.example.org/api/v1", true}, // explicit mapping, case-insensitive
+		{"bsva", "https://tn-eu-3.bsva-ovh.io/api/v1", true},   // first '-' part of the owner label
+		{"bsva", "https://bsva-tn-3.example.io/api/v1", false}, // the owner here is "example"
+		{"taal", "https://taal.evil.example/api/v1", false},    // a subdomain is not the owner
+		{"taal", "https://teranode.taal.co.uk/api/v1", true},   // multi-part public suffix
+		{"teranode", "https://teranode.example/api/v1", false}, // generic software tag
+		{"bt", "https://bt-node.example/api/v1", false},        // key below minMinerKeyLen
+		{"antpool", "https://TN.example.org/api/v1", true},     // explicit mapping, case-insensitive
 		{"antpool", "https://other.example.org/api/v1", false},
 		{"taal", "https://example.com/taal/api/v1", false}, // path is not the host
+		{"taal", "http://10.0.0.1:8080/api/v1", false},     // an IP has no owner label
 	}
 	for _, c := range cases {
 		if got := nodeLinksToMiner(c.key, c.url, maps); got != c.want {
@@ -136,6 +145,14 @@ func TestComputeMinerQuorum(t *testing.T) {
 			wantCovered: 0, wantAttrib: 0, wantNodesCov: 2,
 		},
 		{
+			name:   "a window under half the configured size falls back to nodes",
+			blocks: blocksFor(minerRun{"/GorillaPool.com/", 49}),
+			nodes:  []models.UpstreamNodePolicy{gp, taal},
+			// 49 of 100 configured: too thin for blocks; 51% of 2 nodes => 100.
+			threshold: 51, wantBasis: models.MinerQuorumBasisNodes, wantFee: 100,
+			wantCovered: 49, wantAttrib: 49, wantNodesCov: 2,
+		},
+		{
 			name:      "no nodes is unavailable",
 			blocks:    blocksFor(minerRun{minerTAAL, 10}),
 			nodes:     nil,
@@ -198,7 +215,7 @@ func TestComputeMinerQuorum_MinersAndNodeLabels(t *testing.T) {
 	}
 	maps := []config.MinerNodeMapping{{Name: "antpool", URLContains: []string{"edge.example.org"}}}
 
-	q, labels := computeMinerQuorum(blocks, nodes, maps, 100, 51)
+	q, labels := computeMinerQuorum(blocks, nodes, maps, len(blocks), 51)
 
 	if q.TipHeight != 1000 {
 		t.Errorf("tipHeight = %d, want 1000", q.TipHeight)

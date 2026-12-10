@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	teranodemodel "github.com/bsv-blockchain/teranode/model"
 	"go.uber.org/zap"
 
 	"github.com/bsv-blockchain/broadcaster/config"
@@ -209,5 +211,83 @@ func TestRecentBlockWindow_KeepsLastGoodWindow(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Errorf("calls = %d, want 2", calls.Load())
+	}
+}
+
+// TestFetchLastBlocks_TeranodeContract serves the bytes Teranode's own
+// encoder (model.BlockInfo.MarshalJSON, what GET /api/v1/lastblocks returns)
+// produces, so a change to that shape fails here and not in production.
+func TestFetchLastBlocks_TeranodeContract(t *testing.T) {
+	var infos []*teranodemodel.BlockInfo
+	var wantHashes []string
+	for i, miner := range []string{minerTAAL, "/GorillaPool.com/"} {
+		prev := chainhash.Hash{byte(i + 1)}
+		root := chainhash.Hash{byte(i + 9)}
+		hdr := &teranodemodel.BlockHeader{
+			Version:        0x20000000,
+			HashPrevBlock:  &prev,
+			HashMerkleRoot: &root,
+			Timestamp:      1_765_000_000 + uint32(i),
+			Nonce:          uint32(i),
+		}
+		infos = append(infos, &teranodemodel.BlockInfo{
+			Height:      uint32(900_000 - i),
+			BlockHeader: hdr.Bytes(),
+			Miner:       miner,
+		})
+		wantHashes = append(wantHashes, hdr.Hash().String())
+	}
+	body, err := json.Marshal(infos)
+	if err != nil {
+		t.Fatalf("marshal teranode BlockInfo: %v", err)
+	}
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/lastblocks" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(up.Close)
+
+	got, err := fetchLastBlocks(t.Context(), up.URL+"/api/v1", 100)
+	if err != nil {
+		t.Fatalf("fetchLastBlocks: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("blocks = %+v, want 2", got)
+	}
+	if got[0].Height != 900_000 || got[0].Hash != wantHashes[0] || got[0].Miner != minerTAAL {
+		t.Errorf("blocks[0] = %+v, want {900000 %s %s}", got[0], wantHashes[0], minerTAAL)
+	}
+	if got[1].Height != 899_999 || got[1].Hash != wantHashes[1] || got[1].Miner != "/GorillaPool.com/" {
+		t.Errorf("blocks[1] = %+v", got[1])
+	}
+}
+
+func TestRecentBlockWindow_SkipsDeadEndpoints(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusBadGateway)
+	}))
+	t.Cleanup(dead.Close)
+	var calls atomic.Int32
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode([]lastBlocksEntry{{Height: 7, Hash: "h7", Miner: minerTAAL}})
+	}))
+	t.Cleanup(live.Close)
+
+	// Three dead endpoints first: the old code asked only these and gave up.
+	urls := []string{dead.URL + "/a", dead.URL + "/b", dead.URL + "/c", live.URL}
+	srv := &Server{
+		cfg:      &config.Config{},
+		logger:   zap.NewNop(),
+		teranode: teranode.NewClient(urls, "", teranode.HealthConfig{}),
+	}
+	got := srv.recentBlockWindow(t.Context())
+	if len(got) != 1 || got[0].Hash != "h7" || calls.Load() != 1 {
+		t.Errorf("window = %v (live calls %d), want the live endpoint's block", got, calls.Load())
 	}
 }
