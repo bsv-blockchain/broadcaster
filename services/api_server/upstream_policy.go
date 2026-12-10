@@ -39,7 +39,13 @@ const (
 
 // lastBlocksHTTPClient reads the upstream lastblocks endpoint. The per-call
 // context carries the deadline; the client timeout is a second guard.
-var lastBlocksHTTPClient = &http.Client{Timeout: 2 * lastBlocksTimeout}
+// Redirects are not followed: a discovered endpoint passed ssrfguard, but the
+// address it redirects to did not, so following it could reach an internal
+// host. A redirect answers with its 3xx status, which reads as a failure.
+var lastBlocksHTTPClient = &http.Client{
+	Timeout:       2 * lastBlocksTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // blockWindowCache holds the last merged block window. The api-server reads
 // lastblocks at most once per blocks_refresh_ms, whatever the /policy load,

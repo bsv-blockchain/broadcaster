@@ -288,6 +288,29 @@ func TestFetchLastBlocks_TeranodeContract(t *testing.T) {
 	}
 }
 
+// TestFetchLastBlocksDoesNotFollowRedirects checks that an upstream cannot
+// bounce the read to another address, which ssrfguard never validated.
+func TestFetchLastBlocksDoesNotFollowRedirects(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetCalls.Add(1)
+		_, _ = w.Write([]byte(`[{"height":1,"hash":"h1","miner":"/TAAL/"}]`))
+	}))
+	t.Cleanup(target.Close)
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/internal", http.StatusFound)
+	}))
+	t.Cleanup(redirector.Close)
+
+	got, err := fetchLastBlocks(t.Context(), redirector.URL+"/api/v1", 100)
+	if err == nil {
+		t.Errorf("fetchLastBlocks = %v, want an error for the redirect", got)
+	}
+	if targetCalls.Load() != 0 {
+		t.Errorf("redirect target was called %d times, want 0", targetCalls.Load())
+	}
+}
+
 func TestRecentBlockWindow_SkipsDeadEndpoints(t *testing.T) {
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "down", http.StatusBadGateway)
