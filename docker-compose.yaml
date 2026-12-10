@@ -175,7 +175,7 @@ services:
   # RFC1918 and merkle-service's SSRF guard would otherwise reject it. BSV Broadcaster
   # forwards callback_url + callback_token per tx registration.
   merkle-service:
-    image: ${MERKLE_IMAGE:-ghcr.io/bsv-blockchain/merkle-service@sha256:1039ecf76590cf86a8f6788d9d52708f46ab0ed8027e225533c1d67bbcbfe0dd}
+    image: ${MERKLE_IMAGE:-ghcr.io/bsv-blockchain/merkle-service@sha256:450f7d32e9ad1cfd1eb79571bcec5f79169493467baf1db4aca810c4bfb9b2c6}
     environment:
       MODE: all-in-one
       LOG_LEVEL: info
