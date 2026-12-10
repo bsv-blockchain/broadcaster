@@ -9,7 +9,10 @@ import (
 )
 
 // minerTAAL is a common coinbase miner tag form.
-const minerTAAL = "/TAAL/"
+const (
+	minerTAAL    = "/TAAL/"
+	minerGorilla = "/GorillaPool.com/"
+)
 
 // minerRun is a run of consecutive blocks by one miner.
 type minerRun struct {
@@ -36,16 +39,16 @@ func node(url string, satPerKB uint64) models.UpstreamNodePolicy {
 
 func TestMinerKey(t *testing.T) {
 	cases := map[string]string{
-		minerTAAL:           "taal",
-		"/GorillaPool.com/": "gorillapool",
-		"  /qdlnk/ ":        "qdlnk",
-		"/SA100/extra":      "sa100",
-		"/bsva-euw/":        "bsva",
-		"/teranode/":        "teranode",
-		"":                  "",
-		"///":               "",
-		"-x/":               "",
-		"Mined by AntPool":  "minedbyantpool",
+		minerTAAL:          "taal",
+		minerGorilla:       "gorillapool",
+		"  /qdlnk/ ":       "qdlnk",
+		"/SA100/extra":     "sa100",
+		"/bsva-euw/":       "bsva",
+		"/teranode/":       "teranode",
+		"":                 "",
+		"///":              "",
+		"-x/":              "",
+		"Mined by AntPool": "minedbyantpool",
 	}
 	for in, want := range cases {
 		if got := minerKey(in); got != want {
@@ -100,7 +103,7 @@ func TestComputeMinerQuorum(t *testing.T) {
 	}{
 		{
 			name:   "cheapest miner alone below 51, so the next rate up",
-			blocks: blocksFor(minerRun{"/GorillaPool.com/", 50}, minerRun{minerTAAL, 50}),
+			blocks: blocksFor(minerRun{minerGorilla, 50}, minerRun{minerTAAL, 50}),
 			nodes:  []models.UpstreamNodePolicy{gp, taal},
 			// 10 sat/kB covers 50/100 < 51; 100 sat/kB covers 100/100.
 			threshold: 51, wantBasis: models.MinerQuorumBasisBlocks, wantFee: 100,
@@ -108,14 +111,14 @@ func TestComputeMinerQuorum(t *testing.T) {
 		},
 		{
 			name:      "cheapest miner at exactly 51 is enough",
-			blocks:    blocksFor(minerRun{"/GorillaPool.com/", 51}, minerRun{minerTAAL, 49}),
+			blocks:    blocksFor(minerRun{minerGorilla, 51}, minerRun{minerTAAL, 49}),
 			nodes:     []models.UpstreamNodePolicy{gp, taal},
 			threshold: 51, wantBasis: models.MinerQuorumBasisBlocks, wantFee: 10,
 			wantCovered: 51, wantAttrib: 100, wantNodesCov: 1,
 		},
 		{
 			name:   "a miner with two nodes needs the higher rate",
-			blocks: blocksFor(minerRun{minerTAAL, 60}, minerRun{"/GorillaPool.com/", 40}),
+			blocks: blocksFor(minerRun{minerTAAL, 60}, minerRun{minerGorilla, 40}),
 			nodes:  []models.UpstreamNodePolicy{gp, taal, taal2},
 			// TAAL's rate is max(100, 50) = 100.
 			threshold: 51, wantBasis: models.MinerQuorumBasisBlocks, wantFee: 100,
@@ -123,7 +126,7 @@ func TestComputeMinerQuorum(t *testing.T) {
 		},
 		{
 			name:   "unlinked blocks count against the threshold",
-			blocks: blocksFor(minerRun{"/GorillaPool.com/", 30}, minerRun{minerTAAL, 30}, minerRun{"/Unknown Miner/", 40}),
+			blocks: blocksFor(minerRun{minerGorilla, 30}, minerRun{minerTAAL, 30}, minerRun{"/Unknown Miner/", 40}),
 			nodes:  []models.UpstreamNodePolicy{gp, taal},
 			// Known miners hold 60/100. 10 covers 30 (<51); 100 covers 60.
 			threshold: 51, wantBasis: models.MinerQuorumBasisBlocks, wantFee: 100,
@@ -146,7 +149,7 @@ func TestComputeMinerQuorum(t *testing.T) {
 		},
 		{
 			name:   "a window under half the configured size falls back to nodes",
-			blocks: blocksFor(minerRun{"/GorillaPool.com/", 49}),
+			blocks: blocksFor(minerRun{minerGorilla, 49}),
 			nodes:  []models.UpstreamNodePolicy{gp, taal},
 			// 49 of 100 configured: too thin for blocks; 51% of 2 nodes => 100.
 			threshold: 51, wantBasis: models.MinerQuorumBasisNodes, wantFee: 100,
@@ -160,7 +163,7 @@ func TestComputeMinerQuorum(t *testing.T) {
 		},
 		{
 			name:   "ties at one rate are added together",
-			blocks: blocksFor(minerRun{"/GorillaPool.com/", 30}, minerRun{"/Other/", 30}, minerRun{minerTAAL, 40}),
+			blocks: blocksFor(minerRun{minerGorilla, 30}, minerRun{"/Other/", 30}, minerRun{minerTAAL, 40}),
 			nodes: []models.UpstreamNodePolicy{
 				gp, node("https://tn.other.net/api/v1", 10), taal,
 			},
