@@ -85,7 +85,7 @@ func TestRefreshUpstreamPolicy_EndToEnd(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		miner := minerTAAL
 		if i%2 == 0 {
-			miner = "/GorillaPool.com/"
+			miner = minerGorilla
 		}
 		entries = append(entries, lastBlocksEntry{Height: uint32(900000 - i), Hash: fmt.Sprintf("%064d", i), Miner: miner})
 	}
@@ -130,7 +130,7 @@ func TestRefreshUpstreamPolicy_EndToEnd(t *testing.T) {
 	if len(upstream.Nodes) != 2 {
 		t.Fatalf("nodes = %+v, want the 2 fresh nodes with a policy", upstream.Nodes)
 	}
-	if upstream.Nodes[0].URL != "https://tn.gorillapool.io/api/v1" || upstream.Nodes[0].Miner != "/GorillaPool.com/" {
+	if upstream.Nodes[0].URL != "https://tn.gorillapool.io/api/v1" || upstream.Nodes[0].Miner != minerGorilla {
 		t.Errorf("nodes[0] = %+v", upstream.Nodes[0])
 	}
 	if upstream.Nodes[1].URL != "https://tn.taal.com/api/v1" || upstream.Nodes[1].Miner != minerTAAL || upstream.Nodes[1].MaxTxSizePolicy != 10 {
@@ -218,9 +218,10 @@ func TestRecentBlockWindow_KeepsLastGoodWindow(t *testing.T) {
 // encoder (model.BlockInfo.MarshalJSON, what GET /api/v1/lastblocks returns)
 // produces, so a change to that shape fails here and not in production.
 func TestFetchLastBlocks_TeranodeContract(t *testing.T) {
-	var infos []*teranodemodel.BlockInfo
-	var wantHashes []string
-	for i, miner := range []string{minerTAAL, "/GorillaPool.com/"} {
+	miners := []string{minerTAAL, minerGorilla}
+	infos := make([]*teranodemodel.BlockInfo, 0, len(miners))
+	wantHashes := make([]string, 0, len(miners))
+	for i, miner := range miners {
 		prev := chainhash.Hash{byte(i + 1)}
 		root := chainhash.Hash{byte(i + 9)}
 		hdr := &teranodemodel.BlockHeader{
@@ -262,7 +263,7 @@ func TestFetchLastBlocks_TeranodeContract(t *testing.T) {
 	if got[0].Height != 900_000 || got[0].Hash != wantHashes[0] || got[0].Miner != minerTAAL {
 		t.Errorf("blocks[0] = %+v, want {900000 %s %s}", got[0], wantHashes[0], minerTAAL)
 	}
-	if got[1].Height != 899_999 || got[1].Hash != wantHashes[1] || got[1].Miner != "/GorillaPool.com/" {
+	if got[1].Height != 899_999 || got[1].Hash != wantHashes[1] || got[1].Miner != minerGorilla {
 		t.Errorf("blocks[1] = %+v", got[1])
 	}
 }
