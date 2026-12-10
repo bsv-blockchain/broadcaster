@@ -1,8 +1,15 @@
 <div align="center">
 
-# 📡&nbsp;&nbsp;BSV Broadcaster
+<br/>
 
-**A P2P-first Bitcoin transaction broadcast client for Teranode with Arc-compatible API**
+<a href="https://github.com/bsv-blockchain/broadcaster"><img src="web/public/icon-512.png" alt="BSV Broadcaster" width="160" height="160"></a>
+
+# BSV Broadcaster
+
+**A P2P-first BSV transaction broadcast client for Teranode with Arc-compatible API**
+
+Registers transactions with Merkle Service and tracks them through the lifecycle.<br/>
+Arc-compatible HTTP, with webhooks and Server-Sent Events.
 
 <br/>
 
@@ -18,7 +25,7 @@
        <code>CI / CD</code> &nbsp;&nbsp;
     </td>
     <td align="left">
-       <a href="https://github.com/bsv-blockchain/broadcaster/actions"><img src="https://img.shields.io/github/actions/workflow/status/bsv-blockchain/broadcaster/fortress.yml?branch=main&label=build&logo=github&style=flat-square" alt="Build"></a>
+       <a href="https://github.com/bsv-blockchain/broadcaster/actions/workflows/fortress.yml"><img src="https://img.shields.io/github/actions/workflow/status/bsv-blockchain/broadcaster/fortress.yml?branch=main&label=build&logo=github&style=flat-square" alt="Build"></a>
        <a href="https://github.com/bsv-blockchain/broadcaster/actions"><img src="https://img.shields.io/github/last-commit/bsv-blockchain/broadcaster?style=flat-square&logo=git&logoColor=white&label=last%20update" alt="Last Commit"></a>
     </td>
     <td align="right">
@@ -61,24 +68,24 @@
 <table align="center">
   <tr>
     <td align="center" width="33%">
-       📦&nbsp;<a href="#-installation"><code>Installation</code></a>
+       🚀&nbsp;<a href="#-installation"><code>Installation</code></a>
     </td>
     <td align="center" width="33%">
-       🚀&nbsp;<a href="#-quick-start"><code>Quick&nbsp;Start</code></a>
+       ⚡&nbsp;<a href="#-quick-start"><code>Quick&nbsp;Start</code></a>
     </td>
     <td align="center" width="33%">
-       📚&nbsp;<a href="#-documentation"><code>Documentation</code></a>
+       ✨&nbsp;<a href="#-features"><code>Features</code></a>
     </td>
   </tr>
   <tr>
     <td align="center">
-       🐳&nbsp;<a href="DOCKER.md"><code>Docker&nbsp;Guide</code></a>
+       🧭&nbsp;<a href="#-how-it-works"><code>How&nbsp;It&nbsp;Works</code></a>
     </td>
     <td align="center">
-       ☸️&nbsp;<a href="doc.md#deployment"><code>Deployment&nbsp;Guide</code></a>
+       📚&nbsp;<a href="#-documentation"><code>Documentation</code></a>
     </td>
     <td align="center">
-       🏗️&nbsp;<a href="#-architecture"><code>Architecture</code></a>
+       🧰&nbsp;<a href="#-development"><code>Development</code></a>
     </td>
   </tr>
   <tr>
@@ -89,6 +96,17 @@
        ⚡&nbsp;<a href="#-benchmarks"><code>Benchmarks</code></a>
     </td>
     <td align="center">
+       🐳&nbsp;<a href="doc.md#docker--podman-compose-microservices"><code>Docker&nbsp;Guide</code></a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+       ☸️&nbsp;<a href="doc.md#deployment"><code>Deployment</code></a>
+    </td>
+    <td align="center">
+       🔐&nbsp;<a href="#-security"><code>Security</code></a>
+    </td>
+    <td align="center">
        🛠️&nbsp;<a href="#-code-standards"><code>Code&nbsp;Standards</code></a>
     </td>
   </tr>
@@ -97,7 +115,7 @@
        🤖&nbsp;<a href="#-ai-usage--assistant-guidelines"><code>AI&nbsp;Usage</code></a>
     </td>
     <td align="center">
-       📚&nbsp;<a href="#-resources"><code>Resources</code></a>
+       📚&nbsp;<a href="#resources"><code>Resources</code></a>
     </td>
     <td align="center">
        🤝&nbsp;<a href="#-contributing"><code>Contributing</code></a>
@@ -107,25 +125,32 @@
     <td align="center">
        👥&nbsp;<a href="#-maintainers"><code>Maintainers</code></a>
     </td>
-    <td align="center">
+    <td align="center" colspan="2">
        📝&nbsp;<a href="#-license"><code>License</code></a>
-    </td>
-    <td align="center">
     </td>
   </tr>
 </table>
+
+<br/>
 <br/>
 
-## 📦 Installation
+**BSV Broadcaster is a lightweight transaction broadcast service for applications on BSV Blockchain.** It registers transactions with Merkle Service, provides an Arc-compatible HTTP API for easy migration, supports pluggable storage and event backends (in-memory), tracks transaction status through the complete lifecycle, and delivers notifications via webhooks and Server-Sent Events (SSE).
+
+<br/>
+
+## 🚀 Installation
 
 **BSV Broadcaster** requires a [supported release of Go](https://golang.org/doc/devel/release.html#policy).
-```shell script
+
+```bash
 go get -u github.com/bsv-blockchain/broadcaster
 ```
 
+To build and run the server, continue with [Quick Start](#-quick-start).
+
 <br/>
 
-## 🚀 Quick Start
+## ⚡ Quick Start
 
 > Looking for per-network setup (mainnet / testnet / teratestnet / regtest)? See [`docs/getting-started.md`](docs/getting-started.md).
 
@@ -191,22 +216,7 @@ You should see output indicating the server is running on port 8080.
 
 <br/>
 
-## 📚 Documentation
-
-### Overview
-
-BSV Broadcaster is a lightweight transaction broadcast service that:
-- Registers transactions with Merkle Service
-- Provides Arc-compatible HTTP API for easy migration
-- Supports pluggable storage and event backends (in-memory)
-- Tracks transaction status through the complete lifecycle
-- Delivers notifications via webhooks and Server-Sent Events (SSE)
-
-**What is [Teranode](https://bsv-blockchain.github.io/teranode/topics/teranodeIntro/)?** Teranode is the next-generation BSV node implementation designed for enterprise-scale transaction processing. BSV Broadcaster acts as a bridge between your application and the Teranode network, handling transaction submission and status tracking.
-
-<br>
-
-### Features
+## ✨ Features
 
 - **Arc-Compatible API** - Drop-in replacement for Arc clients
 - **Chain Tracking** - Blockchain header management with merkle proof validation
@@ -219,7 +229,108 @@ BSV Broadcaster is a lightweight transaction broadcast service that:
 - **Extensible** - All packages public, easy to customize
 - **API Reference** – Dive into the godocs at [pkg.go.dev/github.com/bsv-blockchain/broadcaster](https://pkg.go.dev/github.com/bsv-blockchain/broadcaster)
 
-<br>
+<br/>
+
+## 🧭 How It Works
+
+BSV Broadcaster is a lightweight transaction broadcast service that:
+
+- Registers transactions with Merkle Service
+- Provides an Arc-compatible HTTP API for easy migration
+- Supports pluggable storage and event backends (in-memory)
+- Tracks transaction status through the complete lifecycle
+- Delivers notifications via webhooks and Server-Sent Events (SSE)
+
+**What is [Teranode](https://bsv-blockchain.github.io/teranode/topics/teranodeIntro/)?** Teranode is the next-generation BSV node implementation designed for enterprise-scale transaction processing. BSV Broadcaster acts as a bridge between your application and the Teranode network, handling transaction submission and status tracking.
+
+<br/>
+
+### Transaction Status Flow
+
+```text
+Client → BSV Broadcaster
+   ↓
+RECEIVED (validated locally, queued for propagation)
+   ↓
+ACCEPTED_BY_NETWORK (acknowledged by a Teranode datahub)
+   ↓
+SEEN_ON_NETWORK → SEEN_MULTIPLE_NODES (heard in subtree gossip - in mempool)
+   ↓
+MINED (merkle proof delivered - included in a block)
+```
+
+Side states:
+
+```text
+PENDING_RETRY   no network verdict yet (for example the parent is not accepted); parked for the
+                propagation reaper, which rebroadcasts it until it gets a verdict or exhausts
+                its retry budget (propagation.pending_retry_max_attempts, default 288 - about
+                24h at the 5-minute backoff cap)
+REJECTED        a validator failure at intake, a Teranode rejection, or an exhausted retry
+                budget. The ARC code, when there is one, is in `status` and the reason in
+                `extraInfo`
+```
+
+`REJECTED` is not always a verdict on the bytes. When the durable retry budget runs out the
+reaper stops rebroadcasting, clears the retry state and writes `REJECTED` even though no peer
+gave a verdict; `extraInfo` then starts with `no network verdict after N durable retry attempts`
+and quotes the last network response, if any.
+
+A double spend is reported as `REJECTED` with ARC code `466` - the conflict signal. Teranode's
+reason line is in `extraInfo`; when that line names the spender (`UTXO_SPENT ... already spent by
+tx <txid>`), the spending transaction is in `competingTxs`. `TX_CONFLICTING`,
+`TX_INVALID_DOUBLE_SPEND` and `TX_LOCKED` also map to `466` but do not name a spender, so
+`competingTxs` is omitted: do not rely on the winner being in the payload. Both conflicting
+submissions get `202` - the broadcaster is asynchronous and the network decides - so submit order
+is not a tiebreak: watch the status on `GET /tx`, SSE or a webhook. `SENT_TO_NETWORK` and
+`DOUBLE_SPEND_ATTEMPTED` stay in the status enum for ARC compatibility but are not emitted.
+`IMMUTABLE` is also in the enum but has no producer today: transactions stay `MINED`, so do not
+wait for an `IMMUTABLE` event after 100 confirmations.
+
+<br/>
+
+### Differences from Arc
+
+- **Simpler Deployment** - Single binary with SQLite, no PostgreSQL/NATS required
+- **P2P-First** - Direct gossip listening instead of node callbacks
+- **Teranode-Only** - Designed for Teranode, no legacy node support
+- **Extensible** - All packages public for customization
+
+<br/>
+
+### Key Components
+
+- **P2P client** (`services/p2p_client/`) - Core P2P listener that subscribes to block, subtree, and rejected-tx gossip topics
+- **Store** (`store/`) - SQLite storage for transaction statuses and webhook tracking
+- **TxTracker** (`store/tracker.go`) - In-memory index of transactions being monitored
+- **Event Publisher** (`events/`) - In-memory pub/sub for distributing status updates
+- **Webhook Handler** (`handlers/webhook.go`) - Delivers status updates with retry logic
+- **HTTP Routes** (`routes/fiber/`) - Arc-compatible REST API including SSE streaming
+
+<br/>
+
+### Chain Tracking
+
+BSV Broadcaster uses [go-chaintracks](https://github.com/bsv-blockchain/go-chaintracks) for blockchain header tracking and merkle proof validation. Headers are loaded from embedded checkpoint files on startup and updated via P2P block announcements.
+
+For detailed architecture documentation, see [doc.md](doc.md).
+
+<br/>
+
+## 📚 Documentation
+
+| Document | Description |
+| --- | --- |
+| [Getting started](docs/getting-started.md) | Per-network setup (mainnet / testnet / teratestnet / regtest) |
+| [Architecture](doc.md) | Components, configuration, HTTP API, and repository layout |
+| [Docker Guide](doc.md#docker--podman-compose-microservices) | Docker / Podman compose for the microservices stack (`docker-compose.yaml`, `Dockerfile`) |
+| [Deployment](doc.md#deployment) | Kubernetes manifests in [`deploy/`](deploy/) |
+| [API keys](docs/api-keys.md) | `Authorization: Bearer bsvb_…`, quota, and the auth store |
+| [SSE](docs/sse.md) | `GET /events` wire format, callback tokens, and reconnect |
+| [Config examples](config.example.yaml) | Fully commented options; standalone profile in [`config.example.standalone.yaml`](config.example.standalone.yaml) |
+| [Package docs](https://pkg.go.dev/github.com/bsv-blockchain/broadcaster) | Godoc for the module |
+
+<br/>
 
 ### API Usage
 
@@ -253,94 +364,49 @@ curl http://localhost:3011/health
 
 Interactive API documentation (Scalar UI) available at `http://localhost:3011/docs`
 
-### Transaction Status Flow
-
-```
-Client → BSV Broadcaster
-   ↓
-RECEIVED (validated locally, queued for propagation)
-   ↓
-ACCEPTED_BY_NETWORK (acknowledged by a Teranode datahub)
-   ↓
-SEEN_ON_NETWORK → SEEN_MULTIPLE_NODES (heard in subtree gossip - in mempool)
-   ↓
-MINED (merkle proof delivered - included in a block)
-```
-
-Side states:
-```
-PENDING_RETRY   no network verdict yet (for example the parent is not accepted); parked for the
-                propagation reaper, which rebroadcasts it until it gets a verdict or exhausts
-                its retry budget (propagation.pending_retry_max_attempts, default 288 - about
-                24h at the 5-minute backoff cap)
-REJECTED        a validator failure at intake, a Teranode rejection, or an exhausted retry
-                budget. The ARC code, when there is one, is in `status` and the reason in
-                `extraInfo`
-```
-
-`REJECTED` is not always a verdict on the bytes. When the durable retry budget runs out the
-reaper stops rebroadcasting, clears the retry state and writes `REJECTED` even though no peer
-gave a verdict; `extraInfo` then starts with `no network verdict after N durable retry attempts`
-and quotes the last network response, if any.
-
-A double spend is reported as `REJECTED` with ARC code `466` - the conflict signal. Teranode's
-reason line is in `extraInfo`; when that line names the spender (`UTXO_SPENT ... already spent by
-tx <txid>`), the spending transaction is in `competingTxs`. `TX_CONFLICTING`,
-`TX_INVALID_DOUBLE_SPEND` and `TX_LOCKED` also map to `466` but do not name a spender, so
-`competingTxs` is omitted: do not rely on the winner being in the payload. Both conflicting
-submissions get `202` - the broadcaster is asynchronous and the network decides - so submit order
-is not a tiebreak: watch the status on `GET /tx`, SSE or a webhook. `SENT_TO_NETWORK` and
-`DOUBLE_SPEND_ATTEMPTED` stay in the status enum for ARC compatibility but are not emitted.
-`IMMUTABLE` is also in the enum but has no producer today: transactions stay `MINED`, so do not
-wait for an `IMMUTABLE` event after 100 confirmations.
-
-### Differences from Arc
-
-- **Simpler Deployment** - Single binary with SQLite, no PostgreSQL/NATS required
-- **P2P-First** - Direct gossip listening instead of node callbacks
-- **Teranode-Only** - Designed for Teranode, no legacy node support
-- **Extensible** - All packages public for customization
+<br/>
 
 <details>
 <summary><strong>Configuration Reference</strong></summary>
 
 #### Required Fields
 
-| Field                     | Description                             | Default      |
-|---------------------------|-----------------------------------------|--------------|
+| Field | Description | Default |
+| --- | --- | --- |
 | `teranode.broadcast_urls` | Teranode broadcast service URLs (array) | **Required** |
 
 #### Optional Fields
 
-| Field                       | Description                                  | Default               |
-|-----------------------------|----------------------------------------------|-----------------------|
-| `mode`                      | Operating mode: `embedded`, `remote`         | `embedded`            |
-| `url`                       | BSV Broadcaster server URL (required for remote mode) | -                     |
-| `network`                   | Bitcoin network: `main`, `test`, `stn`       | `main`                |
-| `storage_path`              | Data directory for persistent files          | `~/.bsv-broadcaster`           |
-| `log_level`                 | Log level: `debug`, `info`, `warn`, `error`  | `info`                |
-| `server.address`            | HTTP server listen address                   | `:3011`               |
-| `server.read_timeout`       | HTTP read timeout                            | `30s`                 |
-| `server.write_timeout`      | HTTP write timeout                           | `30s`                 |
-| `server.shutdown_timeout`   | Graceful shutdown timeout                    | `10s`                 |
-| `database.type`             | Storage backend: `sqlite`                    | `sqlite`              |
-| `database.sqlite_path`      | SQLite database file path                    | `~/.bsv-broadcaster/bsv-broadcaster.db` |
-| `events.type`               | Event backend: `memory`                      | `memory`              |
-| `events.buffer_size`        | Event channel buffer size                    | `1000`                |
-| `teranode.datahub_urls`     | DataHub URLs for fetching block data (array) | -                     |
-| `teranode.auth_token`       | Authentication token for Teranode API        | -                     |
-| `teranode.timeout`          | HTTP request timeout                         | `30s`                 |
+| Field | Description | Default |
+| --- | --- | --- |
+| `mode` | Operating mode: `embedded`, `remote` | `embedded` |
+| `url` | BSV Broadcaster server URL (required for remote mode) | - |
+| `network` | BSV network: `main`, `test`, `stn` | `main` |
+| `storage_path` | Data directory for persistent files | `~/.bsv-broadcaster` |
+| `log_level` | Log level: `debug`, `info`, `warn`, `error` | `info` |
+| `server.address` | HTTP server listen address | `:3011` |
+| `server.read_timeout` | HTTP read timeout | `30s` |
+| `server.write_timeout` | HTTP write timeout | `30s` |
+| `server.shutdown_timeout` | Graceful shutdown timeout | `10s` |
+| `database.type` | Storage backend: `sqlite` | `sqlite` |
+| `database.sqlite_path` | SQLite database file path | `~/.bsv-broadcaster/bsv-broadcaster.db` |
+| `events.type` | Event backend: `memory` | `memory` |
+| `events.buffer_size` | Event channel buffer size | `1000` |
+| `teranode.datahub_urls` | DataHub URLs for fetching block data (array) | - |
+| `teranode.auth_token` | Authentication token for Teranode API | - |
+| `teranode.timeout` | HTTP request timeout | `30s` |
 | `validator.max_tx_size_policy` | Maximum transaction size (bytes); `0` tracks the network | `0` (→ `10485760`) |
 | `validator.max_script_size_policy` | Maximum script size (bytes); `0` tracks the network | `0` (→ `500000`) |
-| `validator.max_tx_sigops_counts_policy` | Maximum signature operations (`0` = unlimited) | `0`         |
-| `validator.min_fee_per_kb`  | Minimum fee per KB (satoshis); `0` tracks the network | `0` (→ `100`)      |
-| `webhook.max_retries`       | Max webhook retry attempts                   | `10`                  |
-| `auth.enabled`              | Identify callers by API key (`Authorization: Bearer bsvb_…`); unkeyed callers stay anonymous. See [docs/api-keys.md](docs/api-keys.md) | `false` |
-| `ratelimit.enabled`         | Per-tier rate limits for keyed and anonymous callers (requires `auth.enabled`) | `false` |
-| `auth.store.mongodb.uri`    | Dedicated MongoDB for API keys + quota, shared across deployments (`BSV_BROADCASTER_AUTH_STORE_MONGODB_URI`); unset = main store. See [docs/api-keys.md](docs/api-keys.md) | - |
-| `auth.store.mongodb.database` | Database for `api_keys` / `api_quota` (required with `uri`) | -            |
+| `validator.max_tx_sigops_counts_policy` | Maximum signature operations (`0` = unlimited) | `0` |
+| `validator.min_fee_per_kb` | Minimum fee per KB (satoshis); `0` tracks the network | `0` (→ `100`) |
+| `webhook.max_retries` | Max webhook retry attempts | `10` |
+| `auth.enabled` | Identify callers by API key (`Authorization: Bearer bsvb_…`); unkeyed callers stay anonymous. See [docs/api-keys.md](docs/api-keys.md) | `false` |
+| `ratelimit.enabled` | Per-tier rate limits for keyed and anonymous callers (requires `auth.enabled`) | `false` |
+| `auth.store.mongodb.uri` | Dedicated MongoDB for API keys + quota, shared across deployments (`BSV_BROADCASTER_AUTH_STORE_MONGODB_URI`); unset = main store. See [docs/api-keys.md](docs/api-keys.md) | - |
+| `auth.store.mongodb.database` | Database for `api_keys` / `api_quota` (required with `uri`) | - |
 
 **Planned but not yet implemented:**
+
 - `database.type: postgres` - PostgreSQL storage backend
 - `events.type: redis` - Redis event backend for distributed deployments
 
@@ -376,6 +442,7 @@ When you provide `X-CallbackUrl`, BSV Broadcaster will POST status updates:
 ```
 
 **Features:**
+
 - Automatic retries with linear backoff (1min, 2min, 3min, etc.)
 - Configurable max retries via `webhook.max_retries`
 - Every POST carries `User-Agent: bsv-broadcaster-webhook/<version>` — allowlist the
@@ -397,6 +464,7 @@ BSV Broadcaster provides real-time transaction status updates via SSE, offering 
 #### How It Works
 
 1. **Submit Transaction with Callback Token:**
+
    ```bash
    curl -X POST http://localhost:3011/tx \
      -H "Content-Type: text/plain" \
@@ -405,6 +473,7 @@ BSV Broadcaster provides real-time transaction status updates via SSE, offering 
    ```
 
 2. **Connect SSE Client:**
+
    ```javascript
    const eventSource = new EventSource('http://localhost:3011/events?callbackToken=my-token-123');
 
@@ -415,7 +484,8 @@ BSV Broadcaster provides real-time transaction status updates via SSE, offering 
    ```
 
 3. **Receive Real-Time Updates:**
-   ```
+
+   ```text
    id: 1699632123456789000
    event: status
    data: {"txid":"abc123...","txStatus":"ACCEPTED_BY_NETWORK","timestamp":"2024-11-10T12:00:00Z"}
@@ -430,6 +500,7 @@ When the SSE connection drops, the browser's EventSource automatically reconnect
 #### Event ID Format
 
 Event IDs are nanosecond timestamps (`time.UnixNano()`), ensuring:
+
 - Chronological ordering
 - Virtually collision-free IDs
 - Easy catchup queries by time
@@ -443,11 +514,12 @@ Event IDs are nanosecond timestamps (`time.UnixNano()`), ensuring:
 #### Filtering
 
 Each SSE connection only receives events for transactions submitted with the matching callback token. This allows:
+
 - Multiple users/sessions with isolated event streams
 - Scoped access without complex authentication
 - Simple token-based routing
 
-See [examples/sse_client.html](examples/sse_client.html) and [examples/sse_client.go](examples/sse_client.go) for complete examples.
+See [examples/sse_client.html](examples/sse_client.html) and [examples/sse_client.go](examples/sse_client.go) for complete examples. The wire format is also written up in [docs/sse.md](docs/sse.md).
 
 </details>
 
@@ -526,14 +598,17 @@ func (h *MyHandler) Start(ctx context.Context) error {
 <summary><strong>Troubleshooting</strong></summary>
 
 **Server fails to start with "no teranodes configured"**
+
 - Ensure `teranode.broadcast_urls` is set in your config file with at least one valid URL
 
 **Transactions stuck in RECEIVED or PENDING_RETRY**
+
 - Check the datahub URLs are reachable (`GET /health` lists each one with its health)
 - Verify network connectivity and firewall rules
 - `GET /tx/{txid}` carries the last network answer in `extraInfo` and, for PENDING_RETRY, the next rebroadcast time in `nextRetryAt`
 
 **SQLite errors**
+
 - Ensure `storage_path` directory exists and is writable
 - Check disk space availability
 
@@ -541,22 +616,27 @@ func (h *MyHandler) Start(ctx context.Context) error {
 
 <br/>
 
-## 🏗️ Architecture
+### Resources
 
-### Key Components
+- [Migrating from arcade](docs/migration-arcade-to-bsv-broadcaster.md): upgrade notes for deployments that predate the rename
+- [Architecture Documentation](doc.md)
+- [Observability](docs/observability.md) — OTLP traces/metrics, structured log field canon, and transaction-lifecycle logging
+- [Teranode Documentation](https://docs.bsvblockchain.org/)
+- [Arc API Reference](https://github.com/bitcoin-sv/arc)
 
-- **P2P client** (`services/p2p_client/`) - Core P2P listener that subscribes to block, subtree, and rejected-tx gossip topics
-- **Store** (`store/`) - SQLite storage for transaction statuses and webhook tracking
-- **TxTracker** (`store/tracker.go`) - In-memory index of transactions being monitored
-- **Event Publisher** (`events/`) - In-memory pub/sub for distributing status updates
-- **Webhook Handler** (`handlers/webhook.go`) - Delivers status updates with retry logic
-- **HTTP Routes** (`routes/fiber/`) - Arc-compatible REST API including SSE streaming
+<br/>
 
-### Chain Tracking
+## 🧰 Development
 
-BSV Broadcaster uses [go-chaintracks](https://github.com/bsv-blockchain/go-chaintracks) for blockchain header tracking and merkle proof validation. Headers are loaded from embedded checkpoint files on startup and updated via P2P block announcements.
+Contributors build the same binary as [Quick Start](#-quick-start). **Go 1.27+** is required (see `go.mod` for the exact version). **SQLite** is included with most systems. A **Teranode broadcast URL** is required to run (e.g., `https://arc.taal.com`).
 
-For detailed architecture documentation, see [doc.md](doc.md).
+```bash
+git clone https://github.com/bsv-blockchain/broadcaster.git
+cd broadcaster
+go build -o bsv-broadcaster ./cmd/bsv-broadcaster
+```
+
+Run the checks in [Examples & Tests](#-examples--tests) and [Benchmarks](#-benchmarks) before opening a pull request. Read [Code Standards](#-code-standards) and the [AI Usage & Assistant Guidelines](#-ai-usage--assistant-guidelines). Follow the [contributing guidelines](.github/CONTRIBUTING.md) and the [code of conduct](.github/CODE_OF_CONDUCT.md).
 
 <br/>
 
@@ -566,12 +646,13 @@ All unit tests and examples run via [GitHub Actions](https://github.com/bsv-bloc
 
 Run all tests (fast):
 
-```bash script
+```bash
 magex test
 ```
 
 Run all tests with race detector (slower):
-```bash script
+
+```bash
 magex test:race
 ```
 
@@ -583,7 +664,7 @@ See [examples/](examples) for SSE client examples and the [combined server examp
 
 Run the Go benchmarks:
 
-```bash script
+```bash
 magex bench
 ```
 
@@ -591,30 +672,32 @@ magex bench
 
 <br/>
 
+## 🔐 Security
+
+Do not open a public issue or pull request for a vulnerability. Email [security@bsvassociation.org](mailto:security@bsvassociation.org).
+
+The [security policy](.github/SECURITY.md) covers supported versions, what to include in a report, and the scanners this repository runs. [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/bsv-blockchain/broadcaster) publishes its results for this repository, and [CodeQL](.github/workflows/codeql-analysis.yml) scans pushes and pull requests to `main`.
+
+<br/>
+
 ## 🛠️ Code Standards
+
 Read more about this Go project's [code standards](.github/CODE_STANDARDS.md).
 
 <br/>
 
 ## 🤖 AI Usage & Assistant Guidelines
+
 Read the [AI Usage & Assistant Guidelines](.github/tech-conventions/ai-compliance.md) for details on how AI is used in this project and how to interact with AI assistants.
 
 <br/>
 
-## 📚 Resources
-
-- [Migrating from arcade](docs/migration-arcade-to-bsv-broadcaster.md): upgrade notes for deployments that predate the rename
-- [Architecture Documentation](doc.md)
-- [Observability](docs/observability.md) — OTLP traces/metrics, structured log field canon, and transaction-lifecycle logging
-- [Teranode Documentation](https://docs.bsvblockchain.org/)
-- [Arc API Reference](https://github.com/bitcoin-sv/arc)
-
-<br/>
-
 ## 🤝 Contributing
+
 View the [contributing guidelines](.github/CONTRIBUTING.md) and please follow the [code of conduct](.github/CODE_OF_CONDUCT.md).
 
 ### How can I help?
+
 All kinds of contributions are welcome :raised_hands:!
 The most basic way to show your support is to star :star2: the project, or to raise issues :speech_balloon:.
 
@@ -623,6 +706,7 @@ The most basic way to show your support is to star :star2: the project, or to ra
 <br/>
 
 ## 👥 Maintainers
+
 | [<img src="https://github.com/icellan.png" height="50" alt="Siggi" />](https://github.com/icellan) | [<img src="https://github.com/galt-tr.png" height="50" alt="Galt" />](https://github.com/galt-tr) | [<img src="https://github.com/mrz1836.png" height="50" alt="MrZ" />](https://github.com/mrz1836) |
 |:--------------------------------------------------------------------------------------------------:|:-------------------------------------------------------------------------------------------------:|:------------------------------------------------------------------------------------------------:|
 |                                [Siggi](https://github.com/icellan)                                 |                                [Dylan](https://github.com/galt-tr)                                |                                [MrZ](https://github.com/mrz1836)                                 |
