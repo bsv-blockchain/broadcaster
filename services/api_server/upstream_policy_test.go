@@ -1,0 +1,213 @@
+package api_server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/bsv-blockchain/broadcaster/config"
+	"github.com/bsv-blockchain/broadcaster/models"
+	"github.com/bsv-blockchain/broadcaster/store"
+	"github.com/bsv-blockchain/broadcaster/teranode"
+	"github.com/bsv-blockchain/broadcaster/validator"
+)
+
+const minerA = "/A/"
+
+func TestMergeBlockReports(t *testing.T) {
+	a := []recentBlock{{Height: 3, Hash: "c", Miner: minerA}, {Height: 2, Hash: "b", Miner: minerA}, {Height: 1, Hash: "a", Miner: minerA}}
+	// The second node agrees on 1-2 but reports a different block at 3.
+	b := []recentBlock{{Height: 3, Hash: "x", Miner: "/B/"}, {Height: 2, Hash: "b", Miner: minerA}, {Height: 1, Hash: "a", Miner: minerA}}
+	// The third node agrees with the first, and invents a height above the tip.
+	c := []recentBlock{{Height: 9, Hash: "z", Miner: "/EVIL/"}, {Height: 3, Hash: "c", Miner: minerA}, {Height: 2, Hash: "b", Miner: minerA}}
+
+	got := mergeBlockReports([][]recentBlock{a, b, c}, 100)
+	want := []recentBlock{{Height: 3, Hash: "c", Miner: minerA}, {Height: 2, Hash: "b", Miner: minerA}, {Height: 1, Hash: "a", Miner: minerA}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("merge = %v, want %v", got, want)
+	}
+
+	// The window keeps the highest heights only.
+	got = mergeBlockReports([][]recentBlock{a}, 2)
+	if len(got) != 2 || got[0].Height != 3 || got[1].Height != 2 {
+		t.Errorf("windowed merge = %v, want heights 3,2", got)
+	}
+
+	// One responder is its own majority; failed (nil) reports do not vote.
+	got = mergeBlockReports([][]recentBlock{nil, a, nil}, 100)
+	if len(got) != 3 {
+		t.Errorf("single-responder merge = %v, want 3 blocks", got)
+	}
+
+	if got := mergeBlockReports(nil, 100); len(got) != 0 {
+		t.Errorf("empty merge = %v, want none", got)
+	}
+}
+
+func TestClampMinerTag(t *testing.T) {
+	if got := clampMinerTag(" " + minerTAAL + "\x00\n "); got != minerTAAL {
+		t.Errorf("clampMinerTag = %q, want /TAAL/", got)
+	}
+	long := strings.Repeat("é", 40) // 80 bytes
+	got := clampMinerTag(long)
+	if len(got) > maxMinerTagLen || !strings.HasPrefix(long, got) || len(got)%2 != 0 {
+		t.Errorf("clampMinerTag cut a rune or exceeded cap: %d bytes", len(got))
+	}
+}
+
+// lastBlocksServer serves a Teranode-style /api/v1/lastblocks and counts calls.
+func lastBlocksServer(t *testing.T, blocks []lastBlocksEntry, calls *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/api/v1/lastblocks" || r.URL.Query().Get("n") != "100" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(blocks)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestRefreshUpstreamPolicy_EndToEnd(t *testing.T) {
+	var calls atomic.Int32
+	var entries []lastBlocksEntry
+	for i := 0; i < 100; i++ {
+		miner := minerTAAL
+		if i%2 == 0 {
+			miner = "/GorillaPool.com/"
+		}
+		entries = append(entries, lastBlocksEntry{Height: uint32(900000 - i), Hash: fmt.Sprintf("%064d", i), Miner: miner})
+	}
+	up := lastBlocksServer(t, entries, &calls)
+	dh := up.URL + "/api/v1"
+
+	now := time.Now()
+	ms := &mockStore{datahubEndpoints: []store.DatahubEndpoint{
+		{
+			URL: "https://tn.taal.com/api/v1/", Source: "discovered", LastSeen: now,
+			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 100, MiningFeeBytes: 1000, MaxTxSizePolicy: 10},
+		},
+		{
+			URL: "https://tn.gorillapool.io/api/v1", Source: "discovered", LastSeen: now,
+			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 1, MiningFeeBytes: 100},
+		}, // 10 sat/kB
+		{
+			URL: "https://stale.example/api/v1", Source: "discovered", LastSeen: now.Add(-24 * time.Hour),
+			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 1, MiningFeeBytes: 1000},
+		},
+		{URL: dh, Source: "configured"}, // no policy: listed by /health, not here
+	}}
+
+	srv, router := setupPolicyServer(ms, config.ValidatorConfig{}, validator.NewValidator(nil))
+	srv.teranode = teranode.NewClient([]string{dh}, "", teranode.HealthConfig{})
+
+	// No snapshot yet: the ARC document has no upstream section.
+	if resp := getPolicy(t, router, "/policy"); resp.Upstream != nil {
+		t.Fatalf("upstream before first snapshot = %+v, want nil", resp.Upstream)
+	}
+
+	srv.refreshUpstreamPolicy(t.Context())
+	resp := getPolicy(t, router, "/policy")
+	upstream := resp.Upstream
+	if upstream == nil {
+		t.Fatal("upstream missing after snapshot")
+	}
+	if resp.Policy.MiningFee != (models.FeeAmount{Satoshis: 100, Bytes: 1000}) {
+		t.Errorf("enforced miningFee changed to %+v", resp.Policy.MiningFee)
+	}
+
+	if len(upstream.Nodes) != 2 {
+		t.Fatalf("nodes = %+v, want the 2 fresh nodes with a policy", upstream.Nodes)
+	}
+	if upstream.Nodes[0].URL != "https://tn.gorillapool.io/api/v1" || upstream.Nodes[0].Miner != "/GorillaPool.com/" {
+		t.Errorf("nodes[0] = %+v", upstream.Nodes[0])
+	}
+	if upstream.Nodes[1].URL != "https://tn.taal.com/api/v1" || upstream.Nodes[1].Miner != minerTAAL || upstream.Nodes[1].MaxTxSizePolicy != 10 {
+		t.Errorf("nodes[1] = %+v", upstream.Nodes[1])
+	}
+
+	q := upstream.MinerQuorum
+	// 50/50 split: 10 sat/kB covers only 50% < 51%, so 100 sat/kB.
+	if q.Basis != models.MinerQuorumBasisBlocks || q.MiningFee == nil || q.MiningFee.Satoshis != 100 {
+		t.Errorf("quorum = %s %+v, want blocks 100", q.Basis, q.MiningFee)
+	}
+	if q.BlocksObserved != 100 || q.TipHeight != 900000 || q.CoveredBlocks != 100 {
+		t.Errorf("quorum counts = %+v", q)
+	}
+
+	// A second refresh inside blocks_refresh_ms reuses the cached window.
+	srv.refreshUpstreamPolicy(t.Context())
+	if n := calls.Load(); n != 1 {
+		t.Errorf("lastblocks calls = %d, want 1 (cached)", n)
+	}
+}
+
+func TestRefreshUpstreamPolicy_KeepsSnapshotOnStoreError(t *testing.T) {
+	ms := &mockStore{datahubEndpoints: []store.DatahubEndpoint{
+		{
+			URL: "https://tn.taal.com/api/v1", LastSeen: time.Now(),
+			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 50, MiningFeeBytes: 1000},
+		},
+	}}
+	srv, router := setupPolicyServer(ms, config.ValidatorConfig{}, nil)
+
+	srv.refreshUpstreamPolicy(t.Context())
+	first := srv.upstreamPolicy.Load()
+	if first == nil || first.MinerQuorum.Basis != models.MinerQuorumBasisNodes || first.MinerQuorum.MiningFee.Satoshis != 50 {
+		t.Fatalf("first snapshot = %+v, want nodes basis at 50", first)
+	}
+
+	ms.mu.Lock()
+	ms.datahubErr = errTest
+	ms.mu.Unlock()
+	srv.refreshUpstreamPolicy(t.Context())
+	if srv.upstreamPolicy.Load() != first {
+		t.Error("store error replaced the snapshot; want the previous one kept")
+	}
+	if resp := getPolicy(t, router, "/v1/policy"); resp.Upstream == nil {
+		t.Error("/v1/policy lost the upstream section")
+	}
+}
+
+func TestRecentBlockWindow_KeepsLastGoodWindow(t *testing.T) {
+	var calls atomic.Int32
+	fail := atomic.Bool{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		if fail.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]lastBlocksEntry{{Height: 5, Hash: "h5", Miner: minerTAAL}})
+	}))
+	t.Cleanup(up.Close)
+
+	srv := &Server{
+		cfg: &config.Config{Validator: config.ValidatorConfig{
+			MinerQuorum: config.MinerQuorumConfig{BlocksRefreshMs: 1},
+		}},
+		logger:   zap.NewNop(),
+		teranode: teranode.NewClient([]string{up.URL}, "", teranode.HealthConfig{}),
+	}
+
+	if got := srv.recentBlockWindow(t.Context()); len(got) != 1 {
+		t.Fatalf("first window = %v, want 1 block", got)
+	}
+	fail.Store(true)
+	time.Sleep(5 * time.Millisecond)
+	if got := srv.recentBlockWindow(t.Context()); len(got) != 1 || got[0].Hash != "h5" {
+		t.Errorf("window after failure = %v, want the last good one", got)
+	}
+	if calls.Load() != 2 {
+		t.Errorf("calls = %d, want 2", calls.Load())
+	}
+}

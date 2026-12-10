@@ -1514,6 +1514,54 @@ type ValidatorConfig struct {
 	// has NOT pinned; a pinned dimension is left alone.
 	// 0 => DefaultValidatorObservedFeeRefreshMs.
 	ObservedFeeRefreshMs uint64 `mapstructure:"observed_fee_refresh_ms"`
+
+	// MinerQuorum configures the advisory upstream section of GET /policy:
+	// the per-node policies of every upstream Teranode, and the lowest fee
+	// rate that the miners of a threshold share of recent blocks accept. It
+	// never changes what intake enforces.
+	MinerQuorum MinerQuorumConfig `mapstructure:"miner_quorum"`
+}
+
+// MinerQuorumConfig tunes the miner-quorum fee rate in GET /policy.
+//
+// The api-server reads the last WindowBlocks blocks, with the coinbase miner
+// tag of each, from the GET /lastblocks endpoint of its upstream Teranodes. It
+// links each miner to the upstream nodes that the miner operates, then reports
+// the lowest fee rate accepted by the miners of ThresholdPercent of those
+// blocks. The link is a heuristic (the miner tag found in the node URL host)
+// unless the operator states it in Miners.
+type MinerQuorumConfig struct {
+	// Disabled removes the upstream section from GET /policy and stops the
+	// lastblocks reads. Default false.
+	Disabled bool `mapstructure:"disabled"`
+
+	// WindowBlocks is the number of recent blocks that define "the miners".
+	// 0 => DefaultMinerQuorumWindowBlocks.
+	WindowBlocks int `mapstructure:"window_blocks"`
+
+	// ThresholdPercent is the share of the window (in whole percent) that
+	// the selected fee rate must cover. 0 => DefaultMinerQuorumThresholdPercent.
+	ThresholdPercent int `mapstructure:"threshold_percent"`
+
+	// BlocksRefreshMs is the minimum time between two lastblocks reads.
+	// Blocks arrive about every 10 minutes, so the default is 1 minute.
+	// 0 => DefaultMinerQuorumBlocksRefreshMs.
+	BlocksRefreshMs uint64 `mapstructure:"blocks_refresh_ms"`
+
+	// Miners states which upstream nodes a miner operates, for a miner whose
+	// tag does not appear in its node URLs. Each entry adds to the automatic
+	// match; it does not replace it.
+	Miners []MinerNodeMapping `mapstructure:"miners"`
+}
+
+// MinerNodeMapping links one miner tag to the upstream nodes it operates.
+type MinerNodeMapping struct {
+	// Name is the coinbase miner tag, for example "TAAL" or "/TAAL/". The
+	// match ignores case, slashes and a domain suffix such as ".com".
+	Name string `mapstructure:"name"`
+	// URLContains lists substrings. An upstream node whose datahub URL
+	// contains one of them (case-insensitive) belongs to this miner.
+	URLContains []string `mapstructure:"url_contains"`
 }
 
 // DefaultValidatorMinFeePerKB is the production fee floor in satoshis
@@ -1555,6 +1603,15 @@ const (
 	// DefaultValidatorObservedFeeRefreshMs is how often (30 s) the api-server
 	// recomputes the network-minimum fee and updates the intake validator.
 	DefaultValidatorObservedFeeRefreshMs = 30000
+	// DefaultMinerQuorumWindowBlocks is the number of recent blocks (100)
+	// whose miners define the miner-quorum fee rate.
+	DefaultMinerQuorumWindowBlocks = 100
+	// DefaultMinerQuorumThresholdPercent is the share of the window (51%)
+	// that the miner-quorum fee rate must cover.
+	DefaultMinerQuorumThresholdPercent = 51
+	// DefaultMinerQuorumBlocksRefreshMs is the minimum time (1 min) between
+	// two reads of the upstream lastblocks endpoint.
+	DefaultMinerQuorumBlocksRefreshMs = 60000
 	// DefaultEndpointHealthDiscoveredTTLMs is how long (1h) a peer-discovered
 	// datahub URL stays listed after its last node_status announcement.
 	DefaultEndpointHealthDiscoveredTTLMs = 3600000
@@ -1972,6 +2029,10 @@ func setDefaults() {
 	viper.SetDefault("validator.standard_format_supported", false)
 	viper.SetDefault("validator.observed_fee_ttl_ms", DefaultValidatorObservedFeeTTLMs)
 	viper.SetDefault("validator.observed_fee_refresh_ms", DefaultValidatorObservedFeeRefreshMs)
+	viper.SetDefault("validator.miner_quorum.disabled", false)
+	viper.SetDefault("validator.miner_quorum.window_blocks", DefaultMinerQuorumWindowBlocks)
+	viper.SetDefault("validator.miner_quorum.threshold_percent", DefaultMinerQuorumThresholdPercent)
+	viper.SetDefault("validator.miner_quorum.blocks_refresh_ms", DefaultMinerQuorumBlocksRefreshMs)
 }
 
 // validateMerkleService checks the merkle_service block. Every entry of
