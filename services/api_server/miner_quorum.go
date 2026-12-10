@@ -1,0 +1,269 @@
+package api_server
+
+import (
+	"net/url"
+	"sort"
+	"strings"
+
+	"github.com/bsv-blockchain/broadcaster/config"
+	"github.com/bsv-blockchain/broadcaster/models"
+)
+
+// unknownMinerLabel names the blocks whose coinbase carries no miner tag.
+const unknownMinerLabel = "unknown"
+
+// minMinerKeyLen is the shortest normalized miner tag that the automatic
+// URL-host match uses. A shorter key ("sv", "bt") is a substring of too many
+// host names to identify an operator. An explicit config mapping has no limit.
+const minMinerKeyLen = 3
+
+// recentBlock is one block in the miner window: its height, hash and the
+// coinbase miner tag that an upstream Teranode reported for it.
+type recentBlock struct {
+	Height uint32
+	Hash   string
+	Miner  string
+}
+
+// minerKey reduces a coinbase miner tag to a comparable token. Teranode
+// reports the tag as the coinbase text cut after the second slash, so the
+// common forms are "/TAAL/" and "/GorillaPool.com/". The key is lowercase,
+// without slashes, without a domain suffix, and holds only [a-z0-9]:
+// "/TAAL/" -> "taal", "/GorillaPool.com/" -> "gorillapool".
+func minerKey(tag string) string {
+	t := strings.ToLower(strings.TrimSpace(tag))
+	t = strings.TrimLeft(t, "/ ")
+	if i := strings.IndexByte(t, '/'); i >= 0 {
+		t = t[:i]
+	}
+	if i := strings.IndexByte(t, '.'); i > 0 {
+		t = t[:i]
+	}
+	return alnumOnly(t)
+}
+
+// alnumOnly keeps the ASCII letters and digits of s.
+func alnumOnly(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// hostKey returns the lowercase host of rawURL with only [a-z0-9] kept, so
+// "https://teranode-eu-1.taal.com/api/v1" gives "teranodeeu1taalcom". An
+// unparseable URL gives "".
+func hostKey(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return alnumOnly(strings.ToLower(u.Hostname()))
+}
+
+// minerAggregate collects one miner's blocks and linked nodes.
+type minerAggregate struct {
+	key      string
+	display  string
+	blocks   int
+	nodes    []string
+	feePerKB uint64
+	hasFee   bool
+}
+
+// nodeLinksToMiner reports whether the upstream node at nodeURL belongs to
+// the miner with key. An explicit mapping wins; else the key must appear in
+// the URL host.
+func nodeLinksToMiner(key, nodeURL string, mappings []config.MinerNodeMapping) bool {
+	lowerURL := strings.ToLower(nodeURL)
+	for _, m := range mappings {
+		if minerKey(m.Name) != key {
+			continue
+		}
+		for _, sub := range m.URLContains {
+			sub = strings.ToLower(strings.TrimSpace(sub))
+			if sub != "" && strings.Contains(lowerURL, sub) {
+				return true
+			}
+		}
+	}
+	if len(key) < minMinerKeyLen {
+		return false
+	}
+	return strings.Contains(hostKey(nodeURL), key)
+}
+
+// computeMinerQuorum finds the lowest fee rate that the miners of
+// thresholdPercent of the observed blocks accept.
+//
+// Each block counts once, so a miner weighs as much as the blocks it mined.
+// A miner accepts a rate when every upstream node linked to it accepts the
+// rate, so its rate is the highest among its nodes. Blocks with no linked
+// node count in the denominator but never toward the threshold: the result
+// does not assume anything about a miner whose policy is unknown.
+//
+// When those known miners cannot reach the threshold, the function falls
+// back to the rate that thresholdPercent of the upstream nodes accept, and
+// sets Basis to say so. It also returns the miner tag linked to each node
+// URL, for the nodes array.
+//
+// nodes must hold only entries with a non-zero MiningFee.Bytes.
+func computeMinerQuorum(blocks []recentBlock, nodes []models.UpstreamNodePolicy,
+	mappings []config.MinerNodeMapping, windowBlocks, thresholdPercent int,
+) (models.MinerQuorum, map[string]string) {
+	q := models.MinerQuorum{
+		ThresholdPercent: thresholdPercent,
+		WindowBlocks:     windowBlocks,
+		BlocksObserved:   len(blocks),
+		NodesTotal:       len(nodes),
+		Miners:           []models.MinerShare{},
+	}
+
+	nodeFee := make(map[string]uint64, len(nodes))
+	for _, n := range nodes {
+		nodeFee[n.URL] = ceilFeePerKB(n.MiningFee.Satoshis, n.MiningFee.Bytes)
+	}
+
+	// Group the blocks by miner.
+	byKey := make(map[string]*minerAggregate)
+	var order []*minerAggregate
+	for _, b := range blocks {
+		if b.Height > q.TipHeight {
+			q.TipHeight = b.Height
+		}
+		key := minerKey(b.Miner)
+		agg, ok := byKey[key]
+		if !ok {
+			display := strings.TrimSpace(b.Miner)
+			if key == "" {
+				display = unknownMinerLabel
+			}
+			agg = &minerAggregate{key: key, display: display}
+			byKey[key] = agg
+			order = append(order, agg)
+		}
+		agg.blocks++
+	}
+
+	// Most blocks first, so a node shared by two miners is labelled with
+	// the larger one. Name breaks ties for a stable order.
+	sort.SliceStable(order, func(i, j int) bool {
+		if order[i].blocks != order[j].blocks {
+			return order[i].blocks > order[j].blocks
+		}
+		return order[i].display < order[j].display
+	})
+
+	nodeMiner := make(map[string]string)
+	for _, agg := range order {
+		if agg.key == "" {
+			continue // an untagged block cannot be linked to a node
+		}
+		for _, n := range nodes {
+			if !nodeLinksToMiner(agg.key, n.URL, mappings) {
+				continue
+			}
+			agg.nodes = append(agg.nodes, n.URL)
+			if f := nodeFee[n.URL]; !agg.hasFee || f > agg.feePerKB {
+				agg.feePerKB = f
+				agg.hasFee = true
+			}
+			if _, taken := nodeMiner[n.URL]; !taken {
+				nodeMiner[n.URL] = agg.display
+			}
+		}
+		if agg.hasFee {
+			q.AttributedBlocks += agg.blocks
+		}
+	}
+
+	for _, agg := range order {
+		share := models.MinerShare{Miner: agg.display, Blocks: agg.blocks, Nodes: agg.nodes}
+		if agg.hasFee {
+			share.MiningFee = &models.FeeAmount{Satoshis: agg.feePerKB, Bytes: miningFeeBytesBasis}
+		}
+		q.Miners = append(q.Miners, share)
+	}
+
+	fee, basis, ok := blockQuorumFee(order, len(blocks), thresholdPercent)
+	if !ok {
+		fee, basis, ok = nodeQuorumFee(nodeFee, thresholdPercent)
+	}
+	if !ok {
+		q.Basis = models.MinerQuorumBasisUnavailable
+		return q, nodeMiner
+	}
+
+	q.Basis = basis
+	q.MiningFee = &models.FeeAmount{Satoshis: fee, Bytes: miningFeeBytesBasis}
+	for _, agg := range order {
+		if agg.hasFee && agg.feePerKB <= fee {
+			q.CoveredBlocks += agg.blocks
+		}
+	}
+	for _, f := range nodeFee {
+		if f <= fee {
+			q.NodesCovered++
+		}
+	}
+	return q, nodeMiner
+}
+
+// meetsThreshold reports part/total >= percent/100 in integer arithmetic.
+func meetsThreshold(part, total, percent int) bool {
+	return total > 0 && part*100 >= percent*total
+}
+
+// blockQuorumFee walks the miners with a known rate from the cheapest up,
+// and returns the first rate at which the miners that accept it mined
+// thresholdPercent of the observed blocks. ok is false when the known miners
+// together cannot reach the threshold.
+func blockQuorumFee(miners []*minerAggregate, observed, thresholdPercent int) (uint64, string, bool) {
+	known := make([]*minerAggregate, 0, len(miners))
+	for _, m := range miners {
+		if m.hasFee {
+			known = append(known, m)
+		}
+	}
+	sort.SliceStable(known, func(i, j int) bool { return known[i].feePerKB < known[j].feePerKB })
+
+	covered := 0
+	for i, m := range known {
+		covered += m.blocks
+		// Add every miner at the same rate before the test: the rate covers
+		// all of them, not only the first.
+		if i+1 < len(known) && known[i+1].feePerKB == m.feePerKB {
+			continue
+		}
+		if meetsThreshold(covered, observed, thresholdPercent) {
+			return m.feePerKB, models.MinerQuorumBasisBlocks, true
+		}
+	}
+	return 0, "", false
+}
+
+// nodeQuorumFee returns the lowest rate that thresholdPercent of the
+// upstream nodes accept, each node counted once. ok is false with no nodes.
+func nodeQuorumFee(nodeFee map[string]uint64, thresholdPercent int) (uint64, string, bool) {
+	if len(nodeFee) == 0 {
+		return 0, "", false
+	}
+	fees := make([]uint64, 0, len(nodeFee))
+	for _, f := range nodeFee {
+		fees = append(fees, f)
+	}
+	sort.Slice(fees, func(i, j int) bool { return fees[i] < fees[j] })
+	for i, f := range fees {
+		if i+1 < len(fees) && fees[i+1] == f {
+			continue
+		}
+		if meetsThreshold(i+1, len(fees), thresholdPercent) {
+			return f, models.MinerQuorumBasisNodes, true
+		}
+	}
+	return fees[len(fees)-1], models.MinerQuorumBasisNodes, true
+}
