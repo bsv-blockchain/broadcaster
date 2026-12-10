@@ -53,6 +53,26 @@ func TestMergeBlockReports(t *testing.T) {
 	}
 }
 
+// TestMergeBlockReportsMinerTagNeedsMajority checks that a node which agrees
+// on every hash but relabels the miner cannot set the miner of a block, even
+// when its report comes first.
+func TestMergeBlockReportsMinerTagNeedsMajority(t *testing.T) {
+	liar := []recentBlock{{Height: 2, Hash: "b", Miner: "/EVIL/"}, {Height: 1, Hash: "a", Miner: "/EVIL/"}}
+	honest := []recentBlock{{Height: 2, Hash: "b", Miner: minerA}, {Height: 1, Hash: "a", Miner: minerA}}
+
+	got := mergeBlockReports([][]recentBlock{liar, honest, honest}, 100)
+	want := []recentBlock{{Height: 2, Hash: "b", Miner: minerA}, {Height: 1, Hash: "a", Miner: minerA}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("merge = %v, want %v", got, want)
+	}
+
+	// Two nodes that agree on the hash but not the tag: no majority for
+	// either block, so the height is dropped rather than guessed.
+	if got := mergeBlockReports([][]recentBlock{liar, honest}, 100); len(got) != 0 {
+		t.Errorf("split-tag merge = %v, want none", got)
+	}
+}
+
 func TestClampMinerTag(t *testing.T) {
 	if got := clampMinerTag(" " + minerTAAL + "\x00\n "); got != minerTAAL {
 		t.Errorf("clampMinerTag = %q, want /TAAL/", got)
