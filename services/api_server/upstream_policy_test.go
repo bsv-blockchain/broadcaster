@@ -3,6 +3,7 @@ package api_server
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,6 +23,15 @@ import (
 )
 
 const minerA = "/A/"
+
+// writeJSON encodes v to w from an httptest handler. It uses t.Errorf, not
+// t.Fatal, because a handler runs outside the test goroutine.
+func writeJSON(t *testing.T, w io.Writer, v any) {
+	t.Helper()
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Errorf("encode test response: %v", err)
+	}
+}
 
 func TestMergeBlockReports(t *testing.T) {
 	a := []recentBlock{{Height: 3, Hash: "c", Miner: minerA}, {Height: 2, Hash: "b", Miner: minerA}, {Height: 1, Hash: "a", Miner: minerA}}
@@ -93,7 +103,7 @@ func lastBlocksServer(t *testing.T, blocks []lastBlocksEntry, calls *atomic.Int3
 			http.NotFound(w, r)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(blocks)
+		writeJSON(t, w, blocks)
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -209,7 +219,7 @@ func TestRecentBlockWindow_KeepsLastGoodWindow(t *testing.T) {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return
 		}
-		_ = json.NewEncoder(w).Encode([]lastBlocksEntry{{Height: 5, Hash: "h5", Miner: minerTAAL}})
+		writeJSON(t, w, []lastBlocksEntry{{Height: 5, Hash: "h5", Miner: minerTAAL}})
 	}))
 	t.Cleanup(up.Close)
 
@@ -319,7 +329,7 @@ func TestRecentBlockWindow_SkipsDeadEndpoints(t *testing.T) {
 	var calls atomic.Int32
 	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
-		_ = json.NewEncoder(w).Encode([]lastBlocksEntry{{Height: 7, Hash: "h7", Miner: minerTAAL}})
+		writeJSON(t, w, []lastBlocksEntry{{Height: 7, Hash: "h7", Miner: minerTAAL}})
 	}))
 	t.Cleanup(live.Close)
 
