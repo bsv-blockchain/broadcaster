@@ -94,3 +94,44 @@ func TestPolicyConfigEnvOverrides(t *testing.T) {
 		t.Errorf("ObservedFeeRefreshMs = %d, want 5000", v.ObservedFeeRefreshMs)
 	}
 }
+
+// TestMinerQuorumConfig loads the miner_quorum block from YAML through the
+// real defaults, so the nested list of miner mappings is known to decode.
+func TestMinerQuorumConfig(t *testing.T) {
+	v := loadValidatorDefaults(t)
+	mq := v.MinerQuorum
+	if mq.Disabled || mq.WindowBlocks != DefaultMinerQuorumWindowBlocks ||
+		mq.ThresholdPercent != DefaultMinerQuorumThresholdPercent ||
+		mq.BlocksRefreshMs != DefaultMinerQuorumBlocksRefreshMs || len(mq.Miners) != 0 {
+		t.Errorf("miner_quorum defaults = %+v", mq)
+	}
+
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	setDefaults()
+	viper.SetConfigType("yaml")
+	yaml := `
+validator:
+  miner_quorum:
+    window_blocks: 50
+    threshold_percent: 67
+    miners:
+      - name: "/ExampleMiner/"
+        url_contains: ["teranode.example.com", "tn2.example.net"]
+`
+	if err := viper.ReadConfig(strings.NewReader(yaml)); err != nil {
+		t.Fatalf("read yaml: %v", err)
+	}
+	var cfg Config
+	if err := viper.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal config: %v", err)
+	}
+	mq = cfg.Validator.MinerQuorum
+	if mq.WindowBlocks != 50 || mq.ThresholdPercent != 67 || mq.BlocksRefreshMs != DefaultMinerQuorumBlocksRefreshMs {
+		t.Errorf("miner_quorum = %+v", mq)
+	}
+	if len(mq.Miners) != 1 || mq.Miners[0].Name != "/ExampleMiner/" ||
+		len(mq.Miners[0].URLContains) != 2 || mq.Miners[0].URLContains[1] != "tn2.example.net" {
+		t.Errorf("miner_quorum.miners = %+v", mq.Miners)
+	}
+}

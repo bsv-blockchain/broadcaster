@@ -46,6 +46,10 @@ func firstNonZero(v, fallback uint64) uint64 {
 // validator, which the policy refresher keeps in step with what the network
 // will accept — the lowest fee and the most permissive size limits any peer
 // advertises — so /policy always advertises exactly what intake enforces.
+//
+// The optional upstream section adds what intake does not enforce: the
+// policy of each upstream Teranode, and the fee rate that the miners of a
+// quorum of recent blocks accept (see computeMinerQuorum).
 // Read-only; always returns 200.
 func (s *Server) handlePolicy(c *gin.Context) {
 	pol := models.Policy{
@@ -68,9 +72,12 @@ func (s *Server) handlePolicy(c *gin.Context) {
 		pol.MaxTxSigopsCountsPolicy = arcSigops(s.cfg.Validator.MaxTxSigopsCountsPolicy)
 	}
 
+	// The upstream section is a prebuilt snapshot: loading it costs one
+	// atomic read, however often clients ask for /policy.
 	c.JSON(http.StatusOK, models.PolicyResponse{
 		Policy:    pol,
 		Timestamp: time.Now().UTC(),
+		Upstream:  s.upstreamPolicy.Load(),
 	})
 }
 

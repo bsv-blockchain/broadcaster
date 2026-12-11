@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -84,6 +85,14 @@ type Server struct {
 	// unbounded.
 	callbackSlots     *semaphore.Weighted
 	callbackSlotCount int
+
+	// upstreamPolicy is the last snapshot of the advisory upstream section
+	// of GET /policy, built by runUpstreamPolicySnapshotter. Nil until the
+	// first build, and always nil when validator.miner_quorum.disabled is
+	// set. A published snapshot is never changed in place.
+	upstreamPolicy atomic.Pointer[models.UpstreamPolicy]
+	// blockWindow caches the recent block window that the snapshot reads.
+	blockWindow blockWindowCache
 
 	server *http.Server
 	// site is the docs site's static export; nil means the one embedded in
@@ -254,6 +263,13 @@ func (s *Server) Start(ctx context.Context) error {
 			zap.Uint64("refresh_ms", s.observedFeeRefreshMs()),
 			zap.Uint64("ttl_ms", s.observedFeeTTLMs()))
 		go s.runPolicyRefresher(ctx)
+	}
+
+	// Build the advisory upstream section of GET /policy off the request
+	// path. This runs whether or not any dimension is pinned above: the
+	// upstream view is informative even when intake enforces a fixed fee.
+	if s.store != nil && !s.cfg.Validator.MinerQuorum.Disabled {
+		go s.runUpstreamPolicySnapshotter(ctx)
 	}
 
 	addr := fmt.Sprintf("%s:%d", s.cfg.APIServer.Host, s.cfg.APIServer.Port)

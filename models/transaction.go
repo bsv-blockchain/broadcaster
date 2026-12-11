@@ -433,7 +433,102 @@ type Policy struct {
 
 // PolicyResponse wraps Policy in the ARC response envelope with a policy
 // timestamp (RFC 3339).
+//
+// Upstream is a BSV Broadcaster extension to the ARC envelope. ARC clients
+// ignore it. It is absent when the operator disables it, and until the first
+// upstream snapshot is built after start-up.
 type PolicyResponse struct {
-	Policy    Policy    `json:"policy"`
-	Timestamp time.Time `json:"timestamp"`
+	Policy    Policy          `json:"policy"`
+	Timestamp time.Time       `json:"timestamp"`
+	Upstream  *UpstreamPolicy `json:"upstream,omitempty"`
+}
+
+// UpstreamPolicy is the advisory part of GET /policy. It reports the policy
+// that each upstream Teranode advertises, and the fee rate that a quorum of
+// recent block miners accepts. Policy (above) stays what intake enforces;
+// nothing here changes intake.
+type UpstreamPolicy struct {
+	// UpdatedAt is when the api-server built this snapshot. The snapshot is
+	// rebuilt on the observed-policy refresh interval, not for each request.
+	UpdatedAt time.Time `json:"updatedAt"`
+	// Nodes holds one entry for each upstream Teranode with a fresh
+	// advertised policy, sorted by URL.
+	Nodes []UpstreamNodePolicy `json:"nodes"`
+	// MinerQuorum is the recommended fee rate and the evidence for it.
+	MinerQuorum MinerQuorum `json:"minerQuorum"`
+}
+
+// UpstreamNodePolicy is the policy that one upstream Teranode advertised in
+// its node_status announcement.
+type UpstreamNodePolicy struct {
+	URL    string `json:"url"`
+	Source string `json:"source"` // "configured" or "discovered"
+	// LastSeen is when the endpoint registry last refreshed this endpoint:
+	// its last node_status announcement, or for a configured URL possibly
+	// the last process start. The policy itself can be older than that.
+	LastSeen time.Time `json:"lastSeen"`
+	// Miner is the coinbase miner tag linked to this node, or empty when no
+	// recent block miner is linked to it.
+	Miner                   string    `json:"miner,omitempty"`
+	MiningFee               FeeAmount `json:"miningFee"`
+	MaxTxSizePolicy         uint64    `json:"maxtxsizepolicy,omitempty"`
+	MaxScriptSizePolicy     uint64    `json:"maxscriptsizepolicy,omitempty"`
+	MaxTxSigopsCountsPolicy uint64    `json:"maxtxsigopscountspolicy,omitempty"`
+}
+
+// Miner-quorum basis values. They tell a client how much to trust
+// MinerQuorum.MiningFee.
+const (
+	// MinerQuorumBasisBlocks: miners with a known policy mined at least the
+	// threshold share of the window, and MiningFee is accepted by miners of
+	// at least that share. This is the intended result.
+	MinerQuorumBasisBlocks = "blocks"
+	// MinerQuorumBasisNodes: the block evidence cannot reach the threshold
+	// (no block history, or too few blocks link to a known node policy).
+	// MiningFee is instead accepted by at least the threshold share of the
+	// upstream nodes, each node counted once. It is not proof of inclusion.
+	MinerQuorumBasisNodes = "nodes"
+	// MinerQuorumBasisUnavailable: no upstream node advertised a policy.
+	// MiningFee is absent; use policy.miningFee.
+	MinerQuorumBasisUnavailable = "unavailable"
+)
+
+// MinerQuorum is the lowest fee rate that the miners of ThresholdPercent of
+// the last WindowBlocks blocks accept, with the counts that support it.
+type MinerQuorum struct {
+	// MiningFee is the recommended rate in satoshis per 1000 bytes. Absent
+	// when Basis is "unavailable".
+	MiningFee        *FeeAmount `json:"miningFee,omitempty"`
+	Basis            string     `json:"basis"`
+	ThresholdPercent int        `json:"thresholdPercent"`
+	// WindowBlocks is the configured window; BlocksObserved is the number
+	// of blocks actually read (0 when no upstream answered).
+	WindowBlocks   int    `json:"windowBlocks"`
+	BlocksObserved int    `json:"blocksObserved"`
+	TipHeight      uint32 `json:"tipHeight,omitempty"`
+	// AttributedBlocks is the number of observed blocks whose miner links to
+	// at least one upstream node with a policy. CoveredBlocks is the number
+	// of observed blocks whose miner accepts MiningFee.
+	AttributedBlocks int `json:"attributedBlocks"`
+	CoveredBlocks    int `json:"coveredBlocks"`
+	// NodesCovered and NodesTotal count upstream nodes that accept
+	// MiningFee, and all upstream nodes with a policy.
+	NodesCovered int `json:"nodesCovered"`
+	NodesTotal   int `json:"nodesTotal"`
+	// Miners lists each miner in the window, most blocks first.
+	Miners []MinerShare `json:"miners"`
+}
+
+// MinerShare is one miner's part of the window.
+type MinerShare struct {
+	// Miner is the coinbase miner tag as an upstream reported it, or
+	// "unknown" for blocks with no tag.
+	Miner  string `json:"miner"`
+	Blocks int    `json:"blocks"`
+	// MiningFee is the highest fee rate among this miner's linked nodes:
+	// the rate that every one of them accepts. Absent when no upstream node
+	// links to this miner.
+	MiningFee *FeeAmount `json:"miningFee,omitempty"`
+	// Nodes are the URLs of the upstream nodes linked to this miner.
+	Nodes []string `json:"nodes,omitempty"`
 }

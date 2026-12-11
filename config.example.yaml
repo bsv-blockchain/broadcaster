@@ -267,6 +267,23 @@ health:
 #   # network-derived policy and updates intake (default 30 s). Applies to every
 #   # dimension left unpinned; a pinned dimension is left alone.
 #   # observed_fee_refresh_ms: 30000
+#   # miner_quorum adds an advisory "upstream" section to GET /policy: the
+#   # policy of every upstream Teranode, and the lowest fee rate that the
+#   # miners of threshold_percent of the last window_blocks blocks accept.
+#   # Block miners come from the upstream GET /lastblocks endpoint, read at
+#   # most once per blocks_refresh_ms. A miner is linked to a node when its
+#   # coinbase tag (e.g. /TAAL/ -> "taal") equals the owner label of the node
+#   # URL host (teranode-eu-1.taal.com -> "taal"), or through an entry in
+#   # miners. Only miners entries are trusted: announcements are
+#   # unauthenticated. Intake enforcement is unchanged.
+#   # miner_quorum:
+#   #   disabled: false
+#   #   window_blocks: 100
+#   #   threshold_percent: 51
+#   #   blocks_refresh_ms: 60000
+#   #   miners:
+#   #     - name: "/ExampleMiner/"
+#   #       url_contains: ["teranode.example.com"]
 #   # disable_finality_check turns off the nLockTime/BIP113 intake gate
 #   # that rejects provably non-final txs with an actionable reason
 #   # (issue #245). The gate needs a chain source: the embedded
