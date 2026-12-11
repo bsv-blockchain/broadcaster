@@ -12,6 +12,8 @@ import (
 const (
 	minerTAAL    = "/TAAL/"
 	minerGorilla = "/GorillaPool.com/"
+	// keyTAAL is minerTAAL as minerKey reduces it.
+	keyTAAL = "taal"
 )
 
 // minerRun is a run of consecutive blocks by one miner.
@@ -63,19 +65,23 @@ func TestNodeLinksToMiner(t *testing.T) {
 		key, url string
 		want     bool
 	}{
-		{"taal", "https://teranode-eu-1.taal.com/api/v1", true},
+		{keyTAAL, "https://teranode-eu-1.taal.com/api/v1", true},
 		{"gorillapool", "https://tn.gorillapool.io/api/v1", true},
-		{"taal", "https://tn.gorillapool.io/api/v1", false},
+		{keyTAAL, "https://tn.gorillapool.io/api/v1", false},
 		{"bsva", "https://tn-eu-3.bsva-ovh.io/api/v1", true},   // first '-' part of the owner label
 		{"bsva", "https://bsva-tn-3.example.io/api/v1", false}, // the owner here is "example"
-		{"taal", "https://taal.evil.example/api/v1", false},    // a subdomain is not the owner
-		{"taal", "https://teranode.taal.co.uk/api/v1", true},   // multi-part public suffix
+		{keyTAAL, "https://taal.evil.example/api/v1", false},   // a subdomain is not the owner
+		{keyTAAL, "https://taal.evil.com/api/v1", false},       // a subdomain is not the owner
+		{keyTAAL, "https://taal.github.io/api/v1", false},      // free subdomain of a private suffix
+		{keyTAAL, "https://taal.netlify.app/api/v1", false},    // free subdomain of a private suffix
+		{keyTAAL, "https://tn.taal.herokuapp.com/api/v1", false},
+		{keyTAAL, "https://teranode.taal.co.uk/api/v1", true},  // multi-part public suffix
 		{"teranode", "https://teranode.example/api/v1", false}, // generic software tag
 		{"bt", "https://bt-node.example/api/v1", false},        // key below minMinerKeyLen
 		{"antpool", "https://TN.example.org/api/v1", true},     // explicit mapping, case-insensitive
 		{"antpool", "https://other.example.org/api/v1", false},
-		{"taal", "https://example.com/taal/api/v1", false}, // path is not the host
-		{"taal", "http://10.0.0.1:8080/api/v1", false},     // an IP has no owner label
+		{keyTAAL, "https://example.com/taal/api/v1", false}, // path is not the host
+		{keyTAAL, "http://10.0.0.1:8080/api/v1", false},     // an IP has no owner label
 	}
 	for _, c := range cases {
 		if got := nodeLinksToMiner(c.key, c.url, maps); got != c.want {

@@ -70,7 +70,13 @@ func alnumOnly(s string) string {
 // the registrable label (the label just left of the public suffix), and the
 // first '-' part of it. "https://teranode-eu-1.taal.com/api/v1" gives
 // ["taal"]; "https://tn-3.bsva-ovh.io" gives ["bsvaovh", "bsva"].
-// A subdomain never counts, so "taal.evil.example" gives only ["evil"].
+// A subdomain never counts, so "taal.evil.com" gives only ["evil"].
+//
+// A host whose public suffix is not ICANN-managed gives no key. The public
+// suffix list also holds private suffixes such as github.io, netlify.app and
+// herokuapp.com, where anyone can claim a free subdomain: without this rule
+// "taal.github.io" would give ["taal"] and link to TAAL. The rule also drops
+// hosts under a TLD that the list does not know.
 func hostOwnerKeys(rawURL string) []string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -78,6 +84,9 @@ func hostOwnerKeys(rawURL string) []string {
 	}
 	host := strings.ToLower(u.Hostname())
 	if host == "" || net.ParseIP(host) != nil {
+		return nil
+	}
+	if _, icann := publicsuffix.PublicSuffix(host); !icann {
 		return nil
 	}
 	etld1, err := publicsuffix.EffectiveTLDPlusOne(host)
