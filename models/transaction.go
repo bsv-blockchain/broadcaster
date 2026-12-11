@@ -386,7 +386,7 @@ func AppendOrphanedAnchor(history []OrphanedAnchor, anchor OrphanedAnchor) []Orp
 	if anchor.BlockHash == "" {
 		return history
 	}
-	if n := len(history); n > 0 && history[n-1].BlockHash == anchor.BlockHash {
+	if len(history) > 0 && history[len(history)-1].BlockHash == anchor.BlockHash {
 		return history
 	}
 	history = append(history, anchor)
