@@ -213,10 +213,13 @@ paths:
       summary: Submit a single transaction
       description: |
         Submits one Bitcoin SV transaction for validation, propagation, and
-        lifecycle tracking. Synchronous policy/script/fee validation runs before
-        the `202` is returned; fee and script checks are delegated to the
-        network. Pick the body encoding that matches your client — raw bytes are
-        the most efficient.
+        lifecycle tracking. Synchronous policy, script, and fee validation runs
+        in this process before the `202` is returned. `X-SkipFeeValidation` and
+        `X-SkipScriptValidation` are not read; fee checks are always enabled.
+        The body must be Extended Format (EF). A plain raw transaction is
+        refused with `400` and ARC code `460` and, when the status lattice
+        allows it, stored as `REJECTED`. BEEF is not accepted. Pick the body
+        encoding that matches your client — octet-stream has no hex overhead.
 
         The canonical txid is derived from the parsed transaction structure (so
         Extended Format submissions key correctly), not from a hash of the wire
@@ -242,7 +245,7 @@ paths:
           text/plain:
             schema:
               type: string
-              description: Hex-encoded serialized transaction in Extended Format (EF). Whitespace is trimmed before decoding.
+              description: Hex-encoded serialized transaction in Extended Format (EF). Whitespace is trimmed before decoding. A plain raw transaction is rejected with ARC 460.
               example: "0100000001abc...def00000000"
           application/json:
             schema:
@@ -250,8 +253,11 @@ paths:
       responses:
         "202":
           description: |
-            Transaction accepted for processing, or an idempotent re-submit of a
-            txid BSV Broadcaster has already seen.
+            Transaction accepted for processing, or a re-submit of a txid BSV
+            Broadcaster has already seen. `txStatus` echoes the stored state for
+            `ACCEPTED_BY_NETWORK`, `SEEN_*`, and `MINED`. A stored `REJECTED` or
+            `RECEIVED` row is republished and the body answers `txStatus:
+            RECEIVED` — see `SubmitResponse`.
           content:
             application/json:
               schema:
@@ -264,18 +270,27 @@ paths:
                     status: 202
                     txStatus: RECEIVED
                 alreadySubmitted:
-                  summary: Idempotent re-submit (txStatus echoes the existing state)
+                  summary: Idempotent re-submit of ACCEPTED_BY_NETWORK, SEEN_*, or MINED (txStatus echoes the stored state)
                   value:
                     txid: "<hex>"
                     status: 202
                     txStatus: SEEN_ON_NETWORK
+                rejectedResubmit:
+                  summary: Re-submit of stored REJECTED answers RECEIVED; GET keeps REJECTED (a stored RECEIVED row also answers RECEIVED)
+                  value:
+                    txid: "<hex>"
+                    status: 202
+                    txStatus: RECEIVED
         "400":
           description: |
             Malformed request, decode failure, empty transaction, validation
             failure, or unsafe callback URL. On a **validator** failure — a
-            verdict about the transaction bytes — a terminal `REJECTED` row is
-            persisted so subscribers see the outcome, carrying the numeric ARC
-            code as `status`.
+            verdict about the transaction bytes, including a plain raw
+            transaction (ARC `460`) — a terminal `REJECTED` row is persisted
+            so subscribers see the outcome, carrying the numeric ARC code as
+            `status`, when the status lattice allows it. That write can
+            replace an existing `RECEIVED`, `ACCEPTED_BY_NETWORK`, or
+            `PENDING_RETRY` row. It does not replace `SEEN_*` or `MINED`.
 
             The nLockTime/BIP113 finality gate is different: a transaction
             whose locktime is still ahead of the chain's median-time-past
@@ -325,16 +340,19 @@ paths:
       tags: [Transactions]
       summary: Submit a batch of transactions
       description: |
-        Submits a batch of concatenated raw transactions in a single HTTP
-        request. Each transaction is parsed, validated, dedup-CAS'd, and
+        Submits a batch of concatenated Extended Format (EF) transactions in a
+        single HTTP request. Each transaction is parsed, validated with the
+        same policy, script, and fee checks as `POST /tx`, dedup-CAS'd, and
         published as part of one fan-out. No length prefixes or separators —
         each transaction is parsed sequentially using the stream parser.
 
         Bodies are capped at **256 MiB**. If any transaction in the batch fails
         validation the whole call returns `400` with the offending txid and
-        reason; a validator failure records the transaction as `REJECTED`,
-        while a non-final (locktime) failure persists nothing — see `POST /tx`
-        for the verdict-vs-condition distinction and the additive ARC fields.
+        reason, and nothing else in the batch is published. One member that is
+        not EF fails the batch this way (ARC `460`). A validator failure
+        records that member as `REJECTED`; a non-final (locktime) failure
+        persists nothing — see `POST /tx` for the verdict-vs-condition
+        distinction and the additive ARC fields.
       parameters:
         - name: Content-Type
           in: header
@@ -353,7 +371,7 @@ paths:
             schema:
               type: string
               format: binary
-              description: Concatenated raw transaction bytes.
+              description: Concatenated Extended Format (EF) transaction bytes. One non-EF member fails the whole batch with 400.
       responses:
         "202":
           description: Batch accepted; counts reconcile submitted vs duplicates vs total parsed.
@@ -408,8 +426,21 @@ paths:
         Terminal `REJECTED` rows include the rejection reason in `extraInfo`
         and, when classifiable, the numeric ARC code in `status`. A reason
         prefixed `parent rejected` names the rejected ancestor and is
-        retryable: resubmit after the ancestor is accepted (resubmitting a
-        `REJECTED` transaction re-validates and re-broadcasts it).
+        retryable: resubmit the child after the ancestor is accepted.
+
+        Resubmitting a `REJECTED` transaction re-validates it and, when that
+        passes, publishes one propagation message. The propagator broadcasts
+        it on the fast path (in-memory requeues up to
+        `propagation.retry_max_attempts`, default 5). The `202` answers
+        `txStatus: RECEIVED`. The stored row stays `REJECTED`, so this GET
+        keeps returning `REJECTED` with the previous reason until a later
+        write the lattice allows (`ACCEPTED_BY_NETWORK`, `SEEN_*`, and `MINED`
+        may replace `REJECTED`). The SSE stream publishes no new `RECEIVED`
+        frame for that re-post. If no peer answers, the attempt to park the
+        row at `PENDING_RETRY` is skipped — that status cannot replace
+        `REJECTED` — so there is no durable reaper retry and the row stays
+        `REJECTED`. `retryCount` is not reset on the resubmit; see
+        `TransactionStatus.retryCount`.
 
         With `?callbackToken=…` the response additionally carries a
         `callbacks` array: the webhook delivery state of the submissions
@@ -444,7 +475,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/TransactionStatus"
         "404":
-          description: The txid has never been submitted to this BSV Broadcaster instance.
+          description: >
+            This instance has no stored verdict for the txid. That covers a txid
+            that was never submitted here, and a txid whose only submissions were
+            answered with a non-persisting 400 (for example the non-final gate).
+            See the operation description.
           content:
             application/json:
               schema:
@@ -675,17 +710,32 @@ paths:
       responses:
         "200":
           description: |
-            An event stream of status updates. Every frame carries
-            txid/txStatus/timestamp; timestamp is RFC 3339 and carries
-            fractional seconds when the event has sub-second precision, so it
-            denotes the same instant as the frame id. MINED (and IMMUTABLE)
-            frames additionally
-            carry blockHash, blockHeight, and merklePath (the transaction's BUMP,
-            hex-encoded) — the same proof GET /tx/{txid} and the webhook callback
-            return, so push-only clients need not poll. Those three fields are
-            omitted from earlier frames. On a Last-Event-ID reconnect, replayed
-            MINED frames include merklePath best-effort (bounded per reconnect);
-            when omitted, recover it via GET /tx/{txid}.
+            An event stream. `event: status` frames carry txid/txStatus/timestamp;
+            timestamp is RFC 3339 and carries fractional seconds when the event
+            has sub-second precision, so it denotes the same instant as the frame
+            id. Published txStatus values: RECEIVED, ACCEPTED_BY_NETWORK,
+            SEEN_ON_NETWORK, SEEN_MULTIPLE_NODES, MINED, PENDING_RETRY, REJECTED.
+            IMMUTABLE is reserved and is not emitted. MINED (and IMMUTABLE)
+            frames additionally carry blockHash, blockHeight, and merklePath
+            (the transaction's BUMP, hex-encoded) — the same proof GET /tx/{txid}
+            and the webhook callback return, so push-only clients need not poll.
+            Those three fields are omitted from earlier frames. On a Last-Event-ID
+            reconnect, replayed MINED frames include merklePath best-effort
+            (bounded per reconnect); when omitted, recover it via GET /tx/{txid}.
+
+            The stream also emits `event: gap` when it knows the frames it handed
+            this client are discontiguous. `data` is
+            `{"reason","from","count","action":"reconcile"}`. `reason` is
+            `catchup_truncated`, `firehose_drop`, or `replay_unavailable`.
+            `action` is always `reconcile`: re-fetch the affected transactions
+            with GET /tx/{txid}. A client must act on `gap`; unknown event types
+            are otherwise ignored.
+
+            When the server drains a connection it emits `event: shutdown` with
+            `{"reason":"draining"}`, or `{"reason":"draining","reconnectAfterMs":N}`
+            when a reconnect delay was assigned. In that case the frame is
+            preceded by an SSE `retry: N` line. `shutdown` is a deliberate
+            release, not a dropped connection.
           content:
             text/event-stream:
               schema:
@@ -698,6 +748,13 @@ paths:
                 id: 1716205260987654321
                 event: status
                 data: {"txid":"<hex>","txStatus":"MINED","timestamp":"2026-05-20T12:01:00.987654321Z","blockHash":"<hex>","blockHeight":870123,"merklePath":"<BUMP hex>"}
+
+                event: gap
+                data: {"reason":"catchup_truncated","from":"1716205200123456789","count":10000,"action":"reconcile"}
+
+                retry: 1500
+                event: shutdown
+                data: {"reason":"draining","reconnectAfterMs":1500}
 
                 : keepalive
 
@@ -1152,8 +1209,13 @@ components:
       in: header
       required: false
       description: |
-        Set to `true` to receive every status transition. Default behavior
-        delivers only terminal/notable transitions.
+        Set to `true` to POST every webhook status transition except `RECEIVED`.
+        `RECEIVED` is an SSE frame only and is never posted, with or without
+        this header. With the header, webhooks include `ACCEPTED_BY_NETWORK`,
+        `SEEN_ON_NETWORK`, `SEEN_MULTIPLE_NODES`, and `PENDING_RETRY` as well as
+        `MINED` and `REJECTED`. Default behavior delivers only terminal
+        statuses (`MINED` and `REJECTED`; `IMMUTABLE` and
+        `DOUBLE_SPEND_ATTEMPTED` are in that set but are not emitted).
       schema:
         type: string
         enum: ["true", "false"]
@@ -1175,10 +1237,20 @@ components:
         states. PENDING_RETRY means no network verdict yet; the reaper rebroadcasts until a peer
         gives one or the durable retry budget (propagation.pending_retry_max_attempts, default 288)
         runs out, at which point the tx becomes REJECTED with no peer verdict behind it and
-        extraInfo starting "no network verdict after N durable retry attempts". Otherwise REJECTED
-        is a validator or Teranode verdict on the bytes. A double spend is REJECTED with ARC code
-        466, the conflict signal; competingTxs names the spender only when Teranode's reason does
-        (UTXO_SPENT), and is omitted for TX_CONFLICTING, TX_INVALID_DOUBLE_SPEND and TX_LOCKED.
+        extraInfo starting "no network verdict after N durable retry attempts". REJECTED is also
+        written for a validator failure, a Teranode verdict on the bytes, a cascade behind a
+        rejected ancestor (extraInfo prefixed "parent rejected" — queue state, not a verdict on
+        the child), and a peer TX_LOCK_TIME or UTXO_NON_FINAL line (ARC 476, with a retryable
+        hint). That 476 is the peer's chain view and, unlike intake's non-final 400, it is
+        persisted. An intake validator failure on a resubmit can replace RECEIVED,
+        ACCEPTED_BY_NETWORK, or PENDING_RETRY; it cannot replace SEEN_* or MINED. A double spend
+        is REJECTED with ARC code 466; competingTxs names the spender only when Teranode's reason
+        does (UTXO_SPENT), and is omitted for TX_CONFLICTING, TX_INVALID_DOUBLE_SPEND and
+        TX_LOCKED. A later SEEN_* or MINED write that does not carry status or competingTxs leaves
+        the previous values in place, so a recovered row can still show 466 and a competitor.
+        Resubmitting a stored REJECTED row re-validates and publishes one propagation message;
+        POST answers txStatus RECEIVED while GET keeps REJECTED until a lattice-legal later write.
+        If no peer answers, PENDING_RETRY cannot replace REJECTED, so there is no durable retry.
         SENT_TO_NETWORK and DOUBLE_SPEND_ATTEMPTED are reserved for ARC compatibility and are not
         emitted. IMMUTABLE is reserved: nothing emits it yet, so MINED is the last status a
         client receives.
@@ -1233,7 +1305,7 @@ components:
         status:
           type: integer
           description: >-
-            Numeric ARC error code (460-476 taxonomy) recorded with a REJECTED verdict when the failure is classifiable — e.g. 466 conflicting tx, 476 not final. Omitted when zero/unclassified.
+            Numeric ARC error code (460-476 taxonomy) recorded with a REJECTED outcome when the failure is classifiable — e.g. 466 conflicting tx, 476 not final. A later write that omits it leaves the previous code in place, so SEEN_* and MINED can still carry it after a recovery from REJECTED. Omitted from JSON when zero/unclassified. The POST /tx 202 body does not include this field.
         timestamp:
           type: string
           format: date-time
@@ -1264,17 +1336,32 @@ components:
         competingTxs:
           type: array
           description: >-
-            For a REJECTED double spend (ARC code 466), the transaction(s) that already spent the
-            outpoints, when Teranode's reason names them (UTXO_SPENT). Omitted when the reason does
-            not name a spender (TX_CONFLICTING, TX_INVALID_DOUBLE_SPEND, TX_LOCKED).
+            Transaction(s) that already spent the outpoints, when a conflict line names them
+            (UTXO_SPENT). Omitted when the reason does not name a spender (TX_CONFLICTING,
+            TX_INVALID_DOUBLE_SPEND, TX_LOCKED). A later SEEN_* or MINED write that does not
+            carry this field leaves the previous list in place, so it can still be present after
+            the row has left REJECTED. GET /tx/{txid} is where it appears; the POST /tx 202 body
+            does not include it.
           items:
             type: string
         rawTx:
           type: string
-          description: Raw transaction bytes, hex-encoded. Set only while in PENDING_RETRY.
+          description: >-
+            Hex-encoded submitted bytes, when the row still holds them. Intake stores them on the
+            RECEIVED insert. Later status writes that do not mention the bytes leave them in place,
+            including after SEEN_* or MINED, and GET returns them. A PENDING_RETRY park refreshes
+            them. Cleared when a durable retry gives up. Omitted when the row has none: an intake
+            REJECTED that was never stored as RECEIVED, or after that give-up.
         retryCount:
           type: integer
-          description: Number of durable (reaper) rebroadcast attempts so far. Kept as history after a recovery.
+          description: >-
+            Number of times the durable-retry path has bumped this row. Kept as history after a
+            recovery and not reset when a REJECTED row is resubmitted. A resubmit that again finds
+            no peer answer still bumps it. If the bumped count is already past
+            propagation.pending_retry_max_attempts, the give-up path rewrites the REJECTED reason
+            as "no network verdict after N durable retry attempts" and clears rawTx, even though
+            this resubmit only spent the fast-path attempts. While the count is under the cap, the
+            park write is skipped and the previous reason is unchanged.
         nextRetryAt:
           type: string
           format: date-time
@@ -1335,9 +1422,23 @@ components:
     SubmitResponse:
       type: object
       description: |
-        ARC-compatible response for a successful single-transaction submission
-        (both new submissions and idempotent re-submits). status is the integer
-        HTTP code (202 Accepted); txStatus carries the lifecycle state.
+        ARC-compatible response for a successful single-transaction submission.
+        The body is only `txid`, `status`, and `txStatus`. `status` is the
+        integer HTTP code (202 Accepted).
+
+        On a new submission `txStatus` is `RECEIVED`. On an idempotent
+        re-submit of a row already at `ACCEPTED_BY_NETWORK`, `SEEN_ON_NETWORK`,
+        `SEEN_MULTIPLE_NODES`, or `MINED`, `txStatus` echoes that stored state.
+        On a re-submit of a stored `REJECTED` or `RECEIVED` row the transaction
+        is republished and `txStatus` is `RECEIVED` — it does not echo
+        `REJECTED`. `GET /tx/{txid}` keeps returning the stored status
+        (`REJECTED`, with the previous reason) until a later write the status
+        lattice allows, and the SSE stream publishes no new `RECEIVED` frame
+        for that re-post.
+
+        An echoed `SEEN_*` or `MINED` does not include `status` or
+        `competingTxs`. Those fields are on `GET /tx/{txid}`, and they can
+        still be present after the row has left `REJECTED`.
       properties:
         txid:
           type: string

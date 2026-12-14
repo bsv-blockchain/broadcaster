@@ -137,8 +137,8 @@ The `api_server` exposes:
 | GET    | `/ready`                              | Readiness                                                              |
 | GET    | `/metrics`                            | Prometheus scrape endpoint                                             |
 | GET    | `/tx/:txid`                           | Returns current state and merkle proof for a transaction               |
-| POST   | `/tx`                                 | Submit one tx (raw bytes, hex, or JSON `{"rawTx":"<hex>"}`)            |
-| POST   | `/txs`                                | Submit a batch (concatenated raw tx bytes, `application/octet-stream`) |
+| POST   | `/tx`                                 | Submit one Extended Format tx (raw EF bytes, hex, or JSON `{"rawTx":"<hex>"}`). A plain raw tx is refused with 400 / ARC 460 |
+| POST   | `/txs`                                | Submit a batch of concatenated Extended Format txs (`application/octet-stream`). One non-EF member fails the batch with 400 |
 | POST   | `/api/v1/merkle-service/callback`     | Callback sink for merkle-service state transitions                     |
 | GET    | `/chaintracks/v1/...`, `/v2/...`      | Embedded `go-chaintracks` HTTP API (when enabled)                      |
 | GET    | `/chaintracks/<file>`                 | Bulk header file download with HTTP Range support                      |

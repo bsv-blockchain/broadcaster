@@ -65,7 +65,7 @@ var callbackSubscriptionHeaders = []RouteHeader{
 	{
 		Name:        "X-FullStatusUpdates",
 		Requirement: "Optional",
-		Description: "Set to \"true\" to receive every status transition (RECEIVED, SEEN_ON_NETWORK, SEEN_MULTIPLE_NODES, MINED, IMMUTABLE). Default behavior delivers only terminal/notable transitions.",
+		Description: "Set to \"true\" to POST every webhook status transition except RECEIVED, which is never posted (it is an SSE frame only, with or without this header). With the header, webhooks include ACCEPTED_BY_NETWORK, SEEN_ON_NETWORK, SEEN_MULTIPLE_NODES, and PENDING_RETRY as well as MINED and REJECTED. Default behavior delivers only terminal statuses: MINED and REJECTED. IMMUTABLE and DOUBLE_SPEND_ATTEMPTED are in that terminal set but are not emitted.",
 	},
 }
 
@@ -109,7 +109,7 @@ var routeDocs = []RouteDoc{
 		},
 		ResponseStatus: "200 OK",
 		ResponseBody:   "{\n  \"txid\": \"<hex>\",\n  \"txStatus\": \"SEEN_ON_NETWORK\",\n  \"status\": \"SEEN_ON_NETWORK\",\n  \"timestamp\": \"2026-05-20T12:00:00Z\",\n  \"blockHash\": \"<hex|null>\",\n  \"blockHeight\": 870123,\n  \"merklePath\": \"<BUMP hex|null>\",\n  \"extraInfo\": \"\",\n  \"competingTxs\": [],\n  \"callbacks\": [\n    {\n      \"callbackUrl\": \"https://...\",\n      \"lastDeliveredStatus\": \"SEEN_ON_NETWORK\",\n      \"attempts\": 14,\n      \"lastAttemptAt\": \"2026-05-20T12:00:00Z\",\n      \"lastResult\": \"status 403\",\n      \"nextRetryAt\": \"2026-05-20T12:05:00Z\"\n    }\n  ]\n}",
-		Notes:          "Returns 404 if the txid has never been submitted to this BSV Broadcaster instance. The callbacks array appears only with a matching ?callbackToken= and covers only that token's submissions.",
+		Notes:          "Returns 404 when this instance has no stored verdict for the txid: it was never submitted here, or its only submissions were non-persisting 400s (for example the non-final gate). A previously stored verdict does not expire into a 404. The callbacks array appears only with a matching ?callbackToken= and covers only that token's submissions. The numeric status code and competingTxs are left in place by a later write that does not replace them, so a row that recovered from REJECTED to SEEN_* or MINED can still carry 466 and a competitor.",
 	},
 	{
 		Method:      "GET",
@@ -147,13 +147,13 @@ var routeDocs = []RouteDoc{
 		},
 		ResponseStatus: "200 OK · text/event-stream",
 		ResponseBody:   "id: 1716205200123456789\nevent: status\ndata: {\"txid\":\"<hex>\",\"txStatus\":\"SEEN_ON_NETWORK\",\"timestamp\":\"2026-05-20T12:00:00Z\"}\n\nid: 1716205260987654321\nevent: status\ndata: {\"txid\":\"<hex>\",\"txStatus\":\"MINED\",\"timestamp\":\"2026-05-20T12:01:00Z\"}\n\n: keepalive\n\n",
-		Notes:          "Lines prefixed with ':' are SSE comments — BSV Broadcaster sends a `: keepalive` comment every 15 seconds to hold the connection open through intermediaries. The 'id' field is the event timestamp in nanoseconds; clients reconnecting after a network blip should send it back as Last-Event-ID. The SSE service exposes its own /health and /ready endpoints on the same port. Possible txStatus values: RECEIVED, SEEN_ON_NETWORK, SEEN_MULTIPLE_NODES, MINED, IMMUTABLE, REJECTED.",
+		Notes:          "Lines prefixed with ':' are SSE comments — BSV Broadcaster sends a `: keepalive` comment every 15 seconds to hold the connection open through intermediaries. The 'id' field is the event timestamp in nanoseconds; clients reconnecting after a network blip should send it back as Last-Event-ID. The SSE service exposes its own /health and /ready endpoints on the same port. event: status txStatus values that are published: RECEIVED, ACCEPTED_BY_NETWORK, SEEN_ON_NETWORK, SEEN_MULTIPLE_NODES, MINED, PENDING_RETRY, REJECTED. IMMUTABLE is reserved and is not emitted. The stream also emits event: gap when it is discontiguous (reconcile with GET /tx/:txid) and event: shutdown with {\"reason\":\"draining\"} — plus reconnectAfterMs, and an SSE retry line, when a reconnect delay is set — when the server drains. See docs/sse.md.",
 	},
 	{
 		Method:      "POST",
 		Path:        "/tx",
 		Summary:     "Submit a single transaction",
-		Description: "Submits one Bitcoin SV transaction for validation, propagation, and lifecycle tracking. Synchronous policy validation runs before the 202 is returned; fee and script checks are delegated to the network. Pick the body encoding that matches your client — raw bytes are the most efficient.",
+		Description: "Submits one Bitcoin SV transaction for validation, propagation, and lifecycle tracking. Synchronous policy, script, and fee validation runs in this process before the 202 is returned. X-SkipFeeValidation and X-SkipScriptValidation are not read; fee checks are always enabled. The body must be Extended Format (EF). A plain raw transaction is refused with 400 and ARC 460 and, when the status lattice allows it, stored as REJECTED. BEEF is not accepted. Pick the body encoding that matches your client — octet-stream has no hex overhead.",
 		Headers: append(
 			[]RouteHeader{
 				{
@@ -167,29 +167,29 @@ var routeDocs = []RouteDoc{
 		RequestBodies: []RouteBody{
 			{
 				ContentType: "application/octet-stream",
-				Description: "Raw serialized transaction bytes. Most efficient — no encoding overhead. Supports Extended Format; the canonical txid is derived from the parsed transaction structure, not from a hash of the wire bytes.",
+				Description: "Extended Format (EF) transaction bytes. No encoding overhead. A plain (standard-format) transaction is rejected with ARC 460 because validation needs each input's source output. BEEF is not accepted. The canonical txid is derived from the parsed transaction, not from a hash of the wire bytes.",
 				Example:     "<binary raw transaction bytes>",
 			},
 			{
 				ContentType: "text/plain",
-				Description: "Hex-encoded serialized transaction as a UTF-8 string. Whitespace is trimmed before decoding.",
+				Description: "Hex-encoded Extended Format (EF) transaction as a UTF-8 string. Whitespace is trimmed before decoding. A plain raw transaction is rejected with ARC 460.",
 				Example:     "0100000001abc...def00000000",
 			},
 			{
 				ContentType: "application/json",
-				Description: "JSON envelope carrying the hex-encoded transaction. Useful for clients that cannot easily send a raw or text/plain body.",
+				Description: "JSON envelope carrying the hex-encoded Extended Format (EF) transaction. A plain raw transaction is rejected with ARC 460. BEEF is not accepted.",
 				Example:     "{\n  \"rawTx\": \"0100000001abc...def00000000\"\n}",
 			},
 		},
 		ResponseStatus: "202 Accepted",
-		ResponseBody:   "{\n  \"txid\": \"<hex>\",\n  \"status\": 202,\n  \"txStatus\": \"RECEIVED\"\n}\n\n// Idempotent re-submit of a txid BSV Broadcaster has already seen (txStatus echoes the existing state):\n{\n  \"txid\": \"<hex>\",\n  \"status\": 202,\n  \"txStatus\": \"SEEN_ON_NETWORK\"\n}",
-		Notes:          "Returns 400 with a reason field on validation failure (also persisted as a terminal REJECTED row, so subscribers see the outcome). This includes non-final transactions (nLockTime ahead of the chain's median-time-past with a non-final input sequence): the reason states when the tx becomes final — resubmit it then and it re-enters the broadcast pipeline. 503 with Retry-After: 1 is returned when the broker is under backpressure; the transaction was not queued and a retry is safe.",
+		ResponseBody:   "{\n  \"txid\": \"<hex>\",\n  \"status\": 202,\n  \"txStatus\": \"RECEIVED\"\n}\n\n// Idempotent re-submit of a row already at ACCEPTED_BY_NETWORK, SEEN_*, or MINED. txStatus echoes the stored state. The body is only these three fields — status (ARC code) and competingTxs are on GET /tx/:txid:\n{\n  \"txid\": \"<hex>\",\n  \"status\": 202,\n  \"txStatus\": \"SEEN_ON_NETWORK\"\n}\n\n// Re-submit of a stored REJECTED or RECEIVED row republishes the transaction and answers txStatus RECEIVED. GET /tx/:txid keeps the stored status (REJECTED, with the previous reason) until a later write the lattice allows. SSE publishes no new RECEIVED frame for this re-post:\n{\n  \"txid\": \"<hex>\",\n  \"status\": 202,\n  \"txStatus\": \"RECEIVED\"\n}",
+		Notes:          "Returns 400 with a reason field on validation failure. A validator failure (including a plain raw transaction, ARC 460) is persisted as REJECTED when the lattice allows it: it can replace RECEIVED, ACCEPTED_BY_NETWORK, or PENDING_RETRY, and it does not replace SEEN_* or MINED. A non-final transaction (nLockTime ahead of this instance's median-time-past with a non-final input sequence) is different: 400 with ARC 476 and a reason stating when it becomes final, and nothing is persisted — resubmit it once the locktime expires. 503 with Retry-After: 1 is returned when the broker is under backpressure; the transaction was not queued and a retry is safe.",
 	},
 	{
 		Method:      "POST",
 		Path:        "/txs",
 		Summary:     "Submit a batch of transactions",
-		Description: "Submits a batch of concatenated raw transactions in a single HTTP request. Each transaction is parsed, validated, dedup-CAS'd, and published as part of one fan-out. Bodies are capped at 256 MiB.",
+		Description: "Submits a batch of concatenated Extended Format (EF) transactions in a single HTTP request. Each transaction is parsed, validated with the same policy, script, and fee checks as POST /tx, dedup-CAS'd, and published as part of one fan-out. A plain raw member is not accepted. Bodies are capped at 256 MiB.",
 		Headers: append(
 			[]RouteHeader{
 				{
@@ -203,13 +203,13 @@ var routeDocs = []RouteDoc{
 		RequestBodies: []RouteBody{
 			{
 				ContentType: "application/octet-stream",
-				Description: "Concatenated raw transaction bytes. No length prefixes or separators — each transaction is parsed sequentially using the stream parser.",
+				Description: "Concatenated Extended Format (EF) transaction bytes. No length prefixes or separators — each transaction is parsed sequentially using the stream parser. One non-EF member fails the whole batch.",
 				Example:     "<binary raw tx 1><binary raw tx 2>...<binary raw tx N>",
 			},
 		},
 		ResponseStatus: "202 Accepted",
 		ResponseBody:   "{\n  \"submitted\": 42,\n  \"duplicates\": 3,\n  \"total\": 45\n}",
-		Notes:          "If any transaction in the batch fails validation the whole call returns 400 with the offending txid and reason; the failed transaction is recorded as REJECTED.",
+		Notes:          "If any transaction fails validation the whole call returns 400 with the offending txid and reason, and nothing else in the batch is published. A validator failure (including ARC 460 for a non-EF member) records that member as REJECTED. A non-final (locktime) failure persists nothing and still fails the whole batch — see POST /tx.",
 	},
 	{
 		Method:      "POST",

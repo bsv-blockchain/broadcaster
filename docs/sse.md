@@ -44,9 +44,9 @@ data: {"txid":"abc...","txStatus":"SEEN_ON_NETWORK","timestamp":"2026-04-28T18:2
 ```
 
 - `id` is a Unix nanosecond timestamp. Clients should remember the most recent `id` and send it back as `Last-Event-ID` on reconnect (browser `EventSource` does this automatically).
-- `event: status` is the only event type emitted for transaction updates.
-- The first frame for a submitted txid is `RECEIVED`, published once intake has stored the transaction; `ACCEPTED_BY_NETWORK`, `SEEN_ON_NETWORK`, `SEEN_MULTIPLE_NODES` and `MINED` follow as the network reports them (`PENDING_RETRY` and `REJECTED` are the side states). Open the stream before submitting to see the lifecycle from its first state. `RECEIVED` does not follow a later status for the same txid on a stream: if it reaches the server after the stream has already carried a later status for the transaction, live or from catchup, including `MINED` (for example when a duplicate submission racing the first one got the verdict first), it is skipped, so the stream starts at that status instead. The check is per connection and remembers the most recent 16384 txids per status class, so it does not reach across a reconnect whose catchup did not replay the later status. `RECEIVED` is an SSE frame only; webhook callbacks never carry it, even with `X-FullStatusUpdates`. Only the submission that first stores the transaction publishes `RECEIVED`. A resubmission (a retry of a `REJECTED` transaction, a retry after a failed `503`/`500`, or a duplicate racing the first attempt) re-broadcasts it without a new `RECEIVED` frame; the next frame is the network's new verdict, or none if it is rejected again. A stream opened after the first submission gets its current state from the connect-time catchup.
-- `data` is one JSON object per frame. Every frame carries `txid`, `txStatus`, and `timestamp` (RFC 3339, with fractional seconds when the event has sub-second precision — the same instant as `id`, so latency can be measured from the payload alone). Fractional seconds are optional in RFC 3339; a whole-second timestamp is still rendered as `2026-04-28T18:20:56Z`.
+- `event: status` is the only event type emitted for transaction updates. Stream control uses `event: gap` and `event: shutdown` (below).
+- The first frame for a submitted txid is `RECEIVED`, published once intake has stored the transaction; `ACCEPTED_BY_NETWORK`, `SEEN_ON_NETWORK`, `SEEN_MULTIPLE_NODES` and `MINED` follow as the network reports them (`PENDING_RETRY` and `REJECTED` are the side states). Open the stream before submitting to see the lifecycle from its first state. `RECEIVED` does not follow a later status for the same txid on a stream: if it reaches the server after the stream has already carried a later status for the transaction, live or from catchup, including `MINED` (for example when a duplicate submission racing the first one got the verdict first), it is skipped, so the stream starts at that status instead. The check is per connection and remembers the most recent 16384 txids per status class, so it does not reach across a reconnect whose catchup did not replay the later status. `RECEIVED` is an SSE frame only; webhook callbacks never carry it, even with `X-FullStatusUpdates`. Only the submission that first stores the transaction publishes `RECEIVED`. A resubmission (a retry of a `REJECTED` transaction, a retry after a failed `503`/`500`, or a duplicate racing the first attempt) re-broadcasts it without a new `RECEIVED` frame. `POST /tx` still answers `txStatus: RECEIVED` for a stored `REJECTED` or `RECEIVED` row; `GET /tx/{txid}` keeps the stored status, so a `REJECTED` re-post reads `RECEIVED` on `POST` and `REJECTED` on `GET` until a later write the lattice allows. The next frame is the network's new verdict when that verdict changes the stored status. A second `REJECTED` at the same status publishes no frame. If no peer answers, the row stays `REJECTED` — `PENDING_RETRY` cannot replace it, so there is no durable retry and, while `retryCount` is still under the durable cap, no further frame. A row whose `retryCount` is already past that cap is rewritten with the give-up reason and that `REJECTED` frame is published. A stream opened after the first submission gets its current state from the connect-time catchup.
+- `data` is one JSON object per `event: status` frame. Every status frame carries `txid`, `txStatus`, and `timestamp` (RFC 3339, with fractional seconds when the event has sub-second precision — the same instant as `id`, so latency can be measured from the payload alone). Fractional seconds are optional in RFC 3339; a whole-second timestamp is still rendered as `2026-04-28T18:20:56Z`. `event: gap` and `event: shutdown` have their own payloads (below) and do not carry `txStatus`.
 - A blank line terminates each frame.
 
 ### Mined frames carry the merkle proof
@@ -174,6 +174,20 @@ data: {"reason":"catchup_truncated","from":"1786493743374103486","count":10000,"
 Treat a gap as an event to act on, not a warning to log. It is the difference between bounded, self-healing loss and silent loss — a stream that never emits `gap` is complete, and one that does tells you exactly where to look.
 
 Unknown `event:` types must be ignored by conformant clients, so this frame is safe for existing consumers: it costs them nothing and they behave exactly as before.
+
+### `event: shutdown` — the server is draining this connection
+
+When the SSE service drains a connection (a rolling restart, for example) it emits a farewell frame before closing:
+
+```
+retry: 1500
+event: shutdown
+data: {"reason":"draining","reconnectAfterMs":1500}
+```
+
+`reason` is `draining`. `reconnectAfterMs` is present only when this connection was assigned a reconnect delay; the same delay is also sent as an SSE `retry:` line so clients that honour the directive spread their reconnects. Without a delay the frame is `event: shutdown` and `data: {"reason":"draining"}`, with no `retry:` line.
+
+`shutdown` means the server released the connection on purpose. It is not a dropped socket and it is not a `gap`. Reconnect after the hinted delay (or the client's own backoff when no hint was sent). The next connect's catchup is the current stored status, the same as any other reconnect.
 
 ## Failure modes
 
