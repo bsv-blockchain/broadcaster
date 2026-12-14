@@ -280,8 +280,8 @@ A double spend is reported as `REJECTED` with ARC code `466` - the conflict sign
 reason line is in `extraInfo`; when that line names the spender (`UTXO_SPENT ... already spent by
 tx <txid>`), the spending transaction is in `competingTxs`. `TX_CONFLICTING`,
 `TX_INVALID_DOUBLE_SPEND` and `TX_LOCKED` also map to `466` but do not name a spender, so
-`competingTxs` is omitted: do not rely on the winner being in the payload. A later `SEEN_*` or
-`MINED` write that does not carry `status` or `competingTxs` leaves the previous values in place,
+`competingTxs` is omitted: do not rely on the winner being in the payload. A later `ACCEPTED_BY_NETWORK`,
+`SEEN_*` or `MINED` write that does not carry `status` or `competingTxs` leaves the previous values in place,
 so a recovered row can still show `466` and a competitor. Both conflicting
 submissions get `202` - the broadcaster is asynchronous and the network decides - so submit order
 is not a tiebreak: watch the status on `GET /tx`, SSE or a webhook. `SENT_TO_NETWORK` and

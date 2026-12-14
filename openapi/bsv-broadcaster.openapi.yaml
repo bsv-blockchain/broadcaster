@@ -1247,7 +1247,7 @@ components:
         ACCEPTED_BY_NETWORK, or PENDING_RETRY; it cannot replace SEEN_* or MINED. A double spend
         is REJECTED with ARC code 466; competingTxs names the spender only when Teranode's reason
         does (UTXO_SPENT), and is omitted for TX_CONFLICTING, TX_INVALID_DOUBLE_SPEND and
-        TX_LOCKED. A later SEEN_* or MINED write that does not carry status or competingTxs leaves
+        TX_LOCKED. A later ACCEPTED_BY_NETWORK, SEEN_* or MINED write that does not carry status or competingTxs leaves
         the previous values in place, so a recovered row can still show 466 and a competitor.
         Resubmitting a stored REJECTED row re-validates and publishes one propagation message;
         POST answers txStatus RECEIVED while GET keeps REJECTED until a lattice-legal later write.
@@ -1306,7 +1306,7 @@ components:
         status:
           type: integer
           description: >-
-            Numeric ARC error code (460-476 taxonomy) recorded with a REJECTED outcome when the failure is classifiable — e.g. 466 conflicting tx, 476 not final. A later write that omits it leaves the previous code in place, so SEEN_* and MINED can still carry it after a recovery from REJECTED. Omitted from JSON when zero/unclassified. The POST /tx 202 body does not include this field.
+            Numeric ARC error code (460-476 taxonomy) recorded with a REJECTED outcome when the failure is classifiable — e.g. 466 conflicting tx, 476 not final. A later write that omits it leaves the previous code in place, so ACCEPTED_BY_NETWORK, SEEN_* and MINED can still carry it after a recovery from REJECTED. Omitted from JSON when zero/unclassified. The POST /tx 202 body does not include this field.
         timestamp:
           type: string
           format: date-time
@@ -1339,7 +1339,7 @@ components:
           description: >-
             Transaction(s) that already spent the outpoints, when a conflict line names them
             (UTXO_SPENT). Omitted when the reason does not name a spender (TX_CONFLICTING,
-            TX_INVALID_DOUBLE_SPEND, TX_LOCKED). A later SEEN_* or MINED write that does not
+            TX_INVALID_DOUBLE_SPEND, TX_LOCKED). A later ACCEPTED_BY_NETWORK, SEEN_* or MINED write that does not
             carry this field leaves the previous list in place, so it can still be present after
             the row has left REJECTED. GET /tx/{txid} is where it appears; the POST /tx 202 body
             does not include it.
@@ -1437,7 +1437,7 @@ components:
         lattice allows, and the SSE stream publishes no new `RECEIVED` frame
         for that re-post.
 
-        An echoed `SEEN_*` or `MINED` does not include `status` or
+        An echoed `ACCEPTED_BY_NETWORK`, `SEEN_*` or `MINED` does not include `status` or
         `competingTxs`. Those fields are on `GET /tx/{txid}`, and they can
         still be present after the row has left `REJECTED`.
       properties:
