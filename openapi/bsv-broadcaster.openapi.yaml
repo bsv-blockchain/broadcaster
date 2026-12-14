@@ -478,7 +478,8 @@ paths:
           description: >
             This instance has no stored verdict for the txid. That covers a txid
             that was never submitted here, and a txid whose only submissions were
-            answered with a non-persisting 400 (for example the non-final gate).
+            answered with a non-persisting 400 (for example the non-final gate),
+            and a row the store deleted at its tier `retention_days` expiry.
             See the operation description.
           content:
             application/json:
