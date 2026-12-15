@@ -549,3 +549,101 @@ func TestReconciler_RewatchConcurrency(t *testing.T) {
 		t.Fatalf("reconciler setting = %d, want 8", got)
 	}
 }
+
+// redeliverEmpty is merkle-service answering a /reprocess for a block that
+// holds none of the registered txs: BLOCK_PROCESSED with zero STUMPs, on
+// which the builder stamps processed_at and stores no BUMP.
+func redeliverEmpty(t *testing.T, st store.Store, blockHash string, at time.Time) {
+	t.Helper()
+	if err := st.MarkBlockProcessed(context.Background(), blockHash, 0, at); err != nil {
+		t.Fatalf("MarkBlockProcessed %s: %v", blockHash, err)
+	}
+}
+
+// TestReconciler_EmptyCanonicalAfterRewatchRevertsNotParks is testnet
+// 1773592 (arcade-v2-testnet-us-1, 2026-12-08): the orphan …3cdb held the
+// broadcaster's txs, the winner …f58b held none of them, and the txs were
+// never re-mined. The winner's redelivery carried zero STUMPs, so it never
+// had a BUMP; the reconciler read that as "canonical BUMP not available
+// yet", deferred to the cap and parked — leaving every tx MINED against an
+// orphaned block, with its stale proof served on GET /tx, for good. A
+// redelivery requested after the re-watch landed that still builds no BUMP
+// is proof of absence: the txs must revert to SEEN_ON_NETWORK (flagged
+// reorg_unmined), which puts them back in flight for the reaper.
+func TestReconciler_EmptyCanonicalAfterRewatchRevertsNotParks(t *testing.T) {
+	ctx := context.Background()
+	st, merkle, r := newRewatchFixture(t, 3, recShared1, recAOnly)
+	pub := &capturePublisher{}
+	r.publisher = pub
+
+	r.tick(ctx) // re-watch lands → defer 1/3, /reprocess of the canonical block
+	if got := merkle.reprocessed(); len(got) != 1 || got[0] != recCanonical {
+		t.Fatalf("the canonical block must be reprocessed once the re-watch lands, got %v", got)
+	}
+	redeliverEmpty(t, st, recCanonical, time.Now().Add(time.Millisecond))
+
+	r.tick(ctx) // the empty redelivery is in: revert, not defer
+	if rows, _ := st.ListOrphanedBlocksToReconcile(ctx, 10); len(rows) != 0 {
+		t.Fatalf("the orphan must be reconciled, got %d queued rows", len(rows))
+	}
+	for _, id := range []string{recShared1, recAOnly} {
+		if got := statusOf(t, st, id); got.Status != models.StatusSeenOnNetwork {
+			t.Fatalf("tx %s: want SEEN_ON_NETWORK after its block lost to an empty competitor, got %s@%s",
+				id, got.Status, got.BlockHash)
+		}
+	}
+	pub.mu.Lock()
+	defer pub.mu.Unlock()
+	var reverted int
+	for _, ev := range pub.bulks {
+		if ev.Status == models.StatusSeenOnNetwork && ev.ExtraInfo == models.ExtraInfoReorgUnmined {
+			reverted += len(ev.TxIDs)
+		}
+	}
+	if reverted != 2 {
+		t.Fatalf("want a reorg_unmined SEEN_ON_NETWORK event for both txs, got %d txids", reverted)
+	}
+}
+
+// TestReconciler_EmptyCanonicalProcessedBeforeRewatchStillParks: a canonical
+// block processed BEFORE the orphan's txs were re-watched proves nothing —
+// merkle-service may have built it after their post-mine TTL lapsed, so a tx
+// that IS in it produced no STUMP. Only a redelivery the reconciler asked for
+// after the re-watch counts; without one the pass keeps the park.
+func TestReconciler_EmptyCanonicalProcessedBeforeRewatchStillParks(t *testing.T) {
+	ctx := context.Background()
+	st, _, r := newRewatchFixture(t, 2, recShared1)
+	redeliverEmpty(t, st, recCanonical, time.Now().Add(-time.Minute))
+
+	for range 3 { // defer 1/2, defer 2/2, cap → park
+		r.tick(ctx)
+	}
+	if rows, _ := st.ListOrphanedBlocksToReconcile(ctx, 10); len(rows) != 0 {
+		t.Fatalf("the orphan must park and leave the queue, got %d rows", len(rows))
+	}
+	if got := statusOf(t, st, recShared1); got.Status != models.StatusMined || got.BlockHash != recOrphan {
+		t.Fatalf("with no post-re-watch redelivery the tx must stay parked MINED@orphan, got %s@%s",
+			got.Status, got.BlockHash)
+	}
+}
+
+// TestReconciler_EmptyCanonicalWithoutRewatchStillParks: past the hold cap a
+// pass goes on with the re-watch incomplete, and its /reprocess is sent then
+// too — but a redelivery built while some of the orphan's txs were unwatched
+// cannot prove they are absent, so it must not license the revert.
+func TestReconciler_EmptyCanonicalWithoutRewatchStillParks(t *testing.T) {
+	ctx := context.Background()
+	st, merkle, r := newRewatchFixture(t, 2, recShared1)
+
+	merkle.setFail(true)
+	for range 5 { // 2 holds, 2 defers with /reprocess, then retired
+		r.tick(ctx)
+		redeliverEmpty(t, st, recCanonical, time.Now().Add(time.Millisecond))
+	}
+	if rows, _ := st.ListOrphanedBlocksToReconcile(ctx, 10); len(rows) != 0 {
+		t.Fatalf("the orphan must retire past the caps, got %d rows", len(rows))
+	}
+	if got := statusOf(t, st, recShared1); got.Status != models.StatusMined || got.BlockHash != recOrphan {
+		t.Fatalf("an unwatched tx must not be reverted on an empty redelivery, got %s@%s", got.Status, got.BlockHash)
+	}
+}

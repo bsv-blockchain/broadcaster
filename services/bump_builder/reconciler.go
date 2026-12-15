@@ -1056,6 +1056,7 @@ func (r *Reconciler) reconcileBlock(ctx context.Context, row *models.BlockProces
 	// defer (optionally poking merkle-service /reprocess) up to the cap.
 	reanchored := 0
 	canonicalReady := false
+	canonicalMissing := false // the canonical block has no stored BUMP at all (not a corrupt one)
 	if canonicalKnown {
 		n, bumpOK, remineErr := r.remineFromStoredBUMP(ctx, logger, canonicalHash, batchSize)
 		// n is added either way: rows this pass really did re-anchor are
@@ -1085,6 +1086,7 @@ func (r *Reconciler) reconcileBlock(ctx context.Context, row *models.BlockProces
 			return outcomeError
 		default:
 			canonicalReady = bumpOK
+			canonicalMissing = !bumpOK
 		}
 	}
 	// The txs still anchored to O (the canonical re-mine above has moved the
@@ -1138,6 +1140,30 @@ func (r *Reconciler) reconcileBlock(ctx context.Context, row *models.BlockProces
 			logfields.BlockHeight(height), zap.Int("txs_unwatched", r.rewatchPending(orphan)))
 	}
 
+	// A canonical block holding none of our txs never gets a BUMP: its
+	// BLOCK_PROCESSED carries zero STUMPs and the builder only stamps
+	// processed_at. That is not "BUMP not built yet" — once the redelivery
+	// this pass asked for has landed, it is proof that the block holds none of
+	// the orphan's (re-watched) txs, so the pass goes on to the neighborhood
+	// walk and reverts the rest instead of parking them MINED@orphan forever
+	// (testnet 1773592, 2026-12-08: the winner …f58b held none of the
+	// orphan …3cdb's 115k txs, which were never re-mined).
+	if canonicalMissing {
+		proven, err := r.canonicalProvenEmpty(ctx, orphan, orphanedAt, canonicalHash)
+		if err != nil {
+			metrics.ReconcilerTxsReanchoredTotal.Add(float64(reanchored))
+			logger.Warn("failed to read the canonical block's processing status; leaving the block queued for retry",
+				zap.String("canonical_block_hash", canonicalHash), zap.Error(err))
+			return outcomeError
+		}
+		if proven {
+			logger.Info("canonical block was processed with no BUMP after the orphan's txs were re-watched — "+
+				"it holds none of them; reverting what no other canonical block claims",
+				zap.String("canonical_block_hash", canonicalHash))
+			canonicalReady = true
+		}
+	}
+
 	if !canonicalReady && canonicalHash != "" {
 		if r.deferForCanonicalBUMP(ctx, logger, orphan, canonicalHash, true) {
 			metrics.ReconcilerTxsReanchoredTotal.Add(float64(reanchored))
@@ -1179,7 +1205,9 @@ func (r *Reconciler) reconcileBlock(ctx context.Context, row *models.BlockProces
 	// and no further /reprocess spam). A later stored/rebuilt canonical BUMP
 	// re-anchors them through the normal mine path (MINED@O → MINED@canonical
 	// is lattice-legal). RevertWhenUnreconcilable restores the old revert-all
-	// fallback as an opt-in.
+	// fallback as an opt-in. A canonical block redelivered empty after the
+	// re-watch (canonicalProvenEmpty above) is not "unavailable": it set
+	// canonicalReady, so its proof of absence reaches the revert below.
 	if !canonicalReady && !r.cfg.BumpBuilder.Reconciler.RevertWhenUnreconcilable {
 		return r.parkBlock(ctx, logger, orphan, orphanedAt, height, canonicalHash, reanchored)
 	}
@@ -1765,6 +1793,11 @@ type orphanRewatch struct {
 	attempts int      // passes that ended with registrations outstanding
 	holds    int      // passes held back by this re-watch
 	done     bool
+
+	// The first canonical /reprocess sent after the re-watch landed — see
+	// notePostRewatchReprocess.
+	reprocessHash string
+	reprocessAt   time.Time
 }
 
 // merkleEnabled reports whether the merkle-service integration is wired.
@@ -1949,8 +1982,61 @@ func (r *Reconciler) deferForCanonicalBUMP(ctx context.Context, logger *zap.Logg
 			zap.String("canonical_block_hash", canonicalHash))
 		return true
 	}
-	r.requestRebuild(ctx, logger, canonicalHash)
+	pokedAt := r.now()
+	if r.requestRebuild(ctx, logger, canonicalHash) {
+		r.notePostRewatchReprocess(orphan, canonicalHash, pokedAt)
+	}
 	return true
+}
+
+// notePostRewatchReprocess records the first /reprocess of canonicalHash sent
+// after the orphan's re-watch landed. Only a BLOCK_PROCESSED consumed after
+// that moment was built with every one of the orphan's txs registered, so
+// only such a delivery can prove the canonical block holds none of them —
+// see canonicalProvenEmpty. The FIRST such poke is kept: every later
+// delivery is equally valid proof, and re-arming the mark on each defer
+// would reject the delivery of an earlier poke that lands after a later one
+// was sent.
+func (r *Reconciler) notePostRewatchReprocess(orphan, canonicalHash string, at time.Time) {
+	st := r.rewatch[orphan]
+	if st == nil || !st.done {
+		return
+	}
+	if st.reprocessHash == canonicalHash && !st.reprocessAt.IsZero() {
+		return
+	}
+	st.reprocessHash, st.reprocessAt = canonicalHash, at
+}
+
+// canonicalProvenEmpty reports whether the canonical block at the orphan's
+// height has been shown to hold none of the orphan's txs, though it has no
+// stored BUMP: merkle-service redelivered it — processed_at stamped after
+// this reconciler's post-re-watch /reprocess — and the builder found zero
+// STUMPs to build from. The builder stores a BUMP before it stamps
+// processed_at, so a stamp with no BUMP is an empty delivery, not a build in
+// flight.
+//
+// A stale BLOCK_PROCESSED consumed late could stamp processed_at too, but
+// the redelivery this reconciler requested still follows it; if that one
+// carries STUMPs the builder mines the txs into the canonical block, which
+// supersedes the revert (SEEN_ON_NETWORK → MINED is a normal transition).
+func (r *Reconciler) canonicalProvenEmpty(ctx context.Context, orphan string, orphanedAt time.Time, canonicalHash string) (bool, error) {
+	if !r.merkleEnabled() {
+		return false, nil
+	}
+	st := r.rewatch[orphan]
+	if st == nil || !st.gen.Equal(orphanedAt) || !st.done ||
+		st.reprocessHash != canonicalHash || st.reprocessAt.IsZero() {
+		return false, nil
+	}
+	row, err := r.store.GetBlockProcessingStatus(ctx, canonicalHash)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return row.ProcessedAt != nil && row.ProcessedAt.After(st.reprocessAt), nil
 }
 
 // maxDeferAttempts is the configured defer cap, defaulted.
@@ -1965,14 +2051,17 @@ func (r *Reconciler) maxDeferAttempts() int {
 // blockHash (/reprocess), which has the builder rebuild — or, when a stored
 // BUMP does not parse, replace — the block's compound BUMP and re-mine its
 // full level-0 set. Best-effort and a no-op when the merkle client or the
-// callback URL is not configured; the caller keeps its own retry.
-func (r *Reconciler) requestRebuild(ctx context.Context, logger *zap.Logger, blockHash string) {
+// callback URL is not configured; the caller keeps its own retry. Reports
+// whether merkle-service accepted the request.
+func (r *Reconciler) requestRebuild(ctx context.Context, logger *zap.Logger, blockHash string) bool {
 	if !r.merkleEnabled() {
-		return
+		return false
 	}
 	if err := r.merkle.Reprocess(ctx, blockHash, r.cfg.CallbackURL, r.cfg.CallbackToken); err != nil {
 		logger.Warn("merkle-service /reprocess failed", zap.String("reprocess_block_hash", blockHash), zap.Error(err))
+		return false
 	}
+	return true
 }
 
 // reanchorNeighborhood walks the heights above the orphan looking for
