@@ -55,7 +55,7 @@ services:
   # docker.io mirror of docker.redpanda.com/redpandadata/redpanda — the
   # vendor registry stalls podman pulls from some networks.
   redpanda:
-    image: docker.io/redpandadata/redpanda:v26.3.1@sha256:260532f70fd840bf2159106bd4ef900f199c1f5ca2a23cb362642320513b90f5
+    image: docker.io/redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
     command:
       - redpanda
       - start
@@ -83,7 +83,7 @@ services:
 
   # One-shot analogue of _base/topics.yaml; see compose/topic-init.sh.
   topic-init:
-    image: docker.io/redpandadata/redpanda:v26.3.1@sha256:260532f70fd840bf2159106bd4ef900f199c1f5ca2a23cb362642320513b90f5
+    image: docker.io/redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
     entrypoint: ["/bin/bash", "/topic-init.sh"]
     # Keep in step with propagation.partitions in compose/bsv-broadcaster-config.yaml:
     # BSV Broadcaster hard-fails at boot if the topic has fewer partitions than the
@@ -103,7 +103,7 @@ services:
   # 7 services x max_conns 25 = 175 > the alpine default of 100. The other
   # k8s tuning flags (2GB shared_buffers etc.) are dropped — laptop-sized.
   postgres:
-    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    image: docker.io/library/postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
     command: ["-c", "max_connections=500"]
     environment:
       POSTGRES_DB: bsv_broadcaster
@@ -147,7 +147,7 @@ services:
   # merkle-service's own database (never shared with BSV Broadcaster's; postgres:17
   # matches tests/e2e/harness/containers.go).
   merkle-postgres:
-    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+    image: docker.io/library/postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
     environment:
       POSTGRES_DB: merkle
       POSTGRES_USER: merkle
@@ -175,7 +175,7 @@ services:
   # RFC1918 and merkle-service's SSRF guard would otherwise reject it. BSV Broadcaster
   # forwards callback_url + callback_token per tx registration.
   merkle-service:
-    image: ${MERKLE_IMAGE:-ghcr.io/bsv-blockchain/merkle-service@sha256:450f7d32e9ad1cfd1eb79571bcec5f79169493467baf1db4aca810c4bfb9b2c6}
+    image: ${MERKLE_IMAGE:-ghcr.io/bsv-blockchain/merkle-service@sha256:1645247946059fc4ee6e29158028a6056478aab7ffb8ffd6fb81f35556b09b00}
     environment:
       MODE: all-in-one
       LOG_LEVEL: info
@@ -205,7 +205,7 @@ services:
   # OTLP sink for the telemetry env above (tools/otel-collector.yaml
   # unchanged; debug exporter dumps traces/metrics to its logs).
   otel-collector:
-    image: docker.io/otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+    image: docker.io/otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
     command: ["--config=/etc/otel-collector.yaml"]
     volumes:
       - ./tools/otel-collector.yaml:/etc/otel-collector.yaml:Z
