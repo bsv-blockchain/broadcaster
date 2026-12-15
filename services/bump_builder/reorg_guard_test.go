@@ -236,8 +236,8 @@ type prevSeedingStore struct {
 	prevByTxid map[string]*models.TransactionStatus
 }
 
-func (s *prevSeedingStore) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
-	_, _, _ = s.mockStore.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids) // record the call
+func (s *prevSeedingStore) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
+	_, _, _ = s.mockStore.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids, onlyChanged) // record the call
 	prevs := make([]*models.TransactionStatus, 0, len(txids))
 	mined := make([]*models.TransactionStatus, 0, len(txids))
 	for _, txid := range txids {
@@ -309,8 +309,8 @@ type partialMineStore struct {
 	store.Store
 }
 
-func (s *partialMineStore) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
-	prevs, mined, err := s.Store.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids)
+func (s *partialMineStore) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
+	prevs, mined, err := s.Store.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids, onlyChanged)
 	if err != nil {
 		return prevs, mined, err
 	}
@@ -359,9 +359,9 @@ type partialMineRecordingStore struct {
 }
 
 func (s *partialMineRecordingStore) SetMinedByTxIDs(
-	ctx context.Context, blockHash string, blockHeight uint64, txids []string,
+	ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool,
 ) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
-	prevs, mined, err := s.orphanRecordingStore.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids)
+	prevs, mined, err := s.orphanRecordingStore.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids, onlyChanged)
 	if err != nil {
 		return prevs, mined, err
 	}

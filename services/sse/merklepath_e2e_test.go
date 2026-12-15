@@ -68,7 +68,7 @@ func newMerkleSSEHarness(t *testing.T, token string, subIdx int) *merkleSSEHarne
 			t.Fatalf("seed row: %v", sErr)
 		}
 	}
-	if _, _, mErr := st.SetMinedByTxIDs(ctx, sseBlockHash, sseHeight, blk.Txids); mErr != nil {
+	if _, _, mErr := st.SetMinedByTxIDs(ctx, sseBlockHash, sseHeight, blk.Txids, false); mErr != nil {
 		t.Fatalf("SetMinedByTxIDs: %v", mErr)
 	}
 	if bErr := st.InsertBUMP(ctx, sseBlockHash, sseHeight, blk.BumpBytes); bErr != nil {

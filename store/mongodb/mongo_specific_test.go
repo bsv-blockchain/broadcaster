@@ -541,7 +541,7 @@ func TestDataSizedReads_UseCallerContext(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	seedStatus(t, s, "sized-1", models.StatusSeenOnNetwork, time.Now())
-	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-sized", 700, []string{"sized-1"}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-sized", 700, []string{"sized-1"}, false); err != nil {
 		t.Fatal(err)
 	}
 	seedStatus(t, s, "sized-2", models.StatusSeenOnNetwork, time.Now())
@@ -885,7 +885,7 @@ func TestSetMinedByTxIDs_ZeroHeightPersistsNumeric(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	seedStatus(t, s, "zero", models.StatusSeenOnNetwork, time.Now())
-	if _, mined, err := s.SetMinedByTxIDs(ctx, "blk", 0, []string{"zero"}); err != nil || len(mined) != 1 {
+	if _, mined, err := s.SetMinedByTxIDs(ctx, "blk", 0, []string{"zero"}, false); err != nil || len(mined) != 1 {
 		t.Fatalf("SetMinedByTxIDs: %v (%d mined)", err, len(mined))
 	}
 	var raw bson.M
@@ -928,7 +928,7 @@ func TestSetMinedByTxIDs_SameBlockReplayAndImmutable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prevs, mined, err := s.SetMinedByTxIDs(ctx, "blk", 42, []string{"fresh", "twice", "frozen", "ghost", "fresh"})
+	prevs, mined, err := s.SetMinedByTxIDs(ctx, "blk", 42, []string{"fresh", "twice", "frozen", "ghost", "fresh"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -978,7 +978,7 @@ func TestSetStatusByBlockHash_PagesAndReChecksAnchor(t *testing.T) {
 		want[txid] = true
 	}
 	// One row moved to another block and one was promoted before the revert.
-	if _, _, err := s.SetMinedByTxIDs(ctx, "other", 42, []string{"blk-tx-00003"}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, "other", 42, []string{"blk-tx-00003"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.UpdateStatus(ctx, &models.TransactionStatus{TxID: "blk-tx-00004", Status: models.StatusImmutable}); err != nil {
@@ -1256,7 +1256,7 @@ func TestSetStatusByBlockHash_LastPassRetiringRowsIsNotAnError(t *testing.T) {
 	for _, txid := range want {
 		seedStatus(t, s, txid, models.StatusSeenOnNetwork, time.Now())
 	}
-	if _, _, err := s.SetMinedByTxIDs(ctx, blk, 500, want); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, blk, 500, want, false); err != nil {
 		t.Fatalf("seed mined: %v", err)
 	}
 

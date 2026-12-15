@@ -1146,8 +1146,9 @@ func (s *Store) ClearRetryState(ctx context.Context, txid string, finalStatus mo
 // #279 hardening). A MINED row re-anchored to a DIFFERENT block appends the
 // anchor being superseded to its orph_anchors history first, so the orphaned
 // block's proof stays auditable; first-time MINED and idempotent same-block
-// replays leave history untouched.
-func minedWrite(rec *aero.Record, txid, blockHash string, blockHeight uint64, now time.Time) (ops []*aero.Operation, prev *models.TransactionStatus, ok bool) {
+// replays leave history untouched. With onlyChanged a row already MINED on
+// this block and height is ineligible too (see store.Store).
+func minedWrite(rec *aero.Record, txid, blockHash string, blockHeight uint64, now time.Time, onlyChanged bool) (ops []*aero.Operation, prev *models.TransactionStatus, ok bool) {
 	prevStatus := models.Status(getString(rec, "status"))
 	// Respect the status lattice: of all statuses only IMMUTABLE may not
 	// regress to MINED. See models.Status.CanTransitionFrom.
@@ -1155,6 +1156,9 @@ func minedWrite(rec *aero.Record, txid, blockHash string, blockHeight uint64, no
 		return nil, nil, false
 	}
 	prev = recordToStatus(rec, txid)
+	if onlyChanged && prevStatus == models.StatusMined && prev.BlockHash == blockHash && prev.BlockHeight == blockHeight {
+		return nil, nil, false
+	}
 	// prevs accumulate across a whole block in SetMinedByTxIDs; no caller
 	// reads their body, so drop it (Postgres' prev CTE never selects it).
 	prev.RawTx = nil
@@ -1183,7 +1187,7 @@ func minedWrite(rec *aero.Record, txid, blockHash string, blockHeight uint64, no
 // against the fresh snapshot, and CAS-write — the same read-check-write loop
 // UpdateStatus uses for the lattice. Returns the pre-write row and whether
 // the write was applied (false = row missing or ineligible).
-func (s *Store) setMinedCAS(ctx context.Context, txid, blockHash string, blockHeight uint64, now time.Time) (*models.TransactionStatus, bool, error) {
+func (s *Store) setMinedCAS(ctx context.Context, txid, blockHash string, blockHeight uint64, now time.Time, onlyChanged bool) (*models.TransactionStatus, bool, error) {
 	key, err := s.key(setTransactions, txid)
 	if err != nil {
 		return nil, false, err
@@ -1196,7 +1200,7 @@ func (s *Store) setMinedCAS(ctx context.Context, txid, blockHash string, blockHe
 		if rec == nil {
 			return nil, false, nil
 		}
-		ops, prev, ok := minedWrite(rec, txid, blockHash, blockHeight, now)
+		ops, prev, ok := minedWrite(rec, txid, blockHash, blockHeight, now, onlyChanged)
 		if !ok {
 			return nil, false, nil
 		}
@@ -1230,7 +1234,7 @@ func (s *Store) setMinedCAS(ctx context.Context, txid, blockHash string, blockHe
 // that moved in between falls back to the per-record read-check-write
 // (setMinedCAS) instead of clobbering the concurrent write with stale
 // bookkeeping.
-func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
+func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
 	now := time.Now()
 	var prevs, statuses []*models.TransactionStatus
 
@@ -1280,9 +1284,10 @@ func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeig
 				// Unknown txid — silently skipped, never created.
 				continue
 			}
-			ops, prev, ok := minedWrite(rec, txid, blockHash, blockHeight, now)
+			ops, prev, ok := minedWrite(rec, txid, blockHash, blockHeight, now, onlyChanged)
 			if !ok {
-				// IMMUTABLE — never demoted; no entry in either slice.
+				// IMMUTABLE — never demoted — or (onlyChanged) already mined
+				// here; no entry in either slice.
 				continue
 			}
 			bwp := aero.NewBatchWritePolicy()
@@ -1309,7 +1314,7 @@ func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeig
 				// Another writer landed between snapshot and CAS write —
 				// redo this record alone against a fresh read rather than
 				// silently dropping the MINED transition.
-				prev, applied, err := s.setMinedCAS(ctx, txid, blockHash, blockHeight, now)
+				prev, applied, err := s.setMinedCAS(ctx, txid, blockHash, blockHeight, now, onlyChanged)
 				if err != nil {
 					return prevs, statuses, err
 				}

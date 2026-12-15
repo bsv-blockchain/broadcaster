@@ -1283,7 +1283,7 @@ func TestSetMinedByTxIDs_HandlesNullPrevBlock(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	prevs, mined, err := s.SetMinedByTxIDs(ctx, "blockhashX", 42, []string{"tx-prev-null"})
+	prevs, mined, err := s.SetMinedByTxIDs(ctx, "blockhashX", 42, []string{"tx-prev-null"}, false)
 	if err != nil {
 		t.Fatalf("SetMinedByTxIDs: %v", err)
 	}

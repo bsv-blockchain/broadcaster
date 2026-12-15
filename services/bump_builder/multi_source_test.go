@@ -965,3 +965,62 @@ func TestBuilder_HandleMessage_RebuildWaitsGraceEvenWhenExpectedSetComplete(t *t
 		t.Fatalf("rebuilt BUMP leaves = %d, want 4", got)
 	}
 }
+
+// Every merkle-service delivers BLOCK_PROCESSED for the same block. Once the
+// first delivery stamped the block, a later one must leave the rows it
+// already mined untouched: re-stamping their timestamp_at without publishing
+// moves them past the Last-Event-ID of an SSE client that already has them,
+// so its next reconnect replays the whole block. A late-registered tx in the redelivery still mines,
+// and an unstamped block's rows are still re-stamped because they are
+// republished.
+func TestMarkMinedAndPublish_StampedRedeliveryKeepsMinedRowsUntouched(t *testing.T) {
+	ctx := context.Background()
+	st := newPebbleForTest(t)
+	seedSeen(t, st, recShared1, recShared2)
+	const token = "sse-client"
+	for _, txid := range []string{recShared1, recShared2} {
+		if err := st.InsertSubmission(ctx, &models.Submission{SubmissionID: "sub-" + txid, TxID: txid, CallbackToken: token, CreatedAt: time.Now()}); err != nil {
+			t.Fatalf("InsertSubmission: %v", err)
+		}
+	}
+	pub := &capturePublisher{}
+	b := newTestBuilder(st, "http://127.0.0.1:0")
+	b.publisher = pub
+
+	if !b.markMinedAndPublish(ctx, zap.NewNop(), recCanonical, 10, []string{recShared1}, false) {
+		t.Fatal("first delivery did not complete")
+	}
+	first := statusOf(t, st, recShared1).Timestamp
+
+	if !b.markMinedAndPublish(ctx, zap.NewNop(), recCanonical, 10, []string{recShared1, recShared2}, true) {
+		t.Fatal("stamped redelivery did not complete")
+	}
+	if got := statusOf(t, st, recShared1).Timestamp; !got.Equal(first) {
+		t.Fatalf("already-mined row re-stamped: %v -> %v", first, got)
+	}
+	if got := statusOf(t, st, recShared2); got.Status != models.StatusMined || got.BlockHash != recCanonical {
+		t.Fatalf("late tx: %s on %q, want MINED on the block", got.Status, got.BlockHash)
+	}
+	// What a client resuming from the first MINED event id is replayed.
+	var replayed []string
+	if err := st.IterateStatusesByToken(ctx, token, first, nil, func(s *models.TransactionStatus) error {
+		replayed = append(replayed, s.TxID)
+		return nil
+	}); err != nil {
+		t.Fatalf("IterateStatusesByToken: %v", err)
+	}
+	if len(replayed) != 1 || replayed[0] != recShared2 {
+		t.Fatalf("catchup from the first MINED event id = %v, want only the late tx", replayed)
+	}
+	bulks := pub.bulkEvents()
+	if len(bulks) != 2 || len(bulks[1].TxIDs) != 1 || bulks[1].TxIDs[0] != recShared2 {
+		t.Fatalf("redelivery must publish only the late tx, got %+v", bulks)
+	}
+
+	if !b.markMinedAndPublish(ctx, zap.NewNop(), recCanonical, 10, []string{recShared1}, false) {
+		t.Fatal("unstamped redelivery did not complete")
+	}
+	if got := statusOf(t, st, recShared1).Timestamp; !got.After(first) {
+		t.Fatalf("unstamped redelivery must re-stamp the republished row: %v -> %v", first, got)
+	}
+}

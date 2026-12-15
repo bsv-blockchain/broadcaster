@@ -1120,7 +1120,7 @@ WHERE txid=$1`
 // blockHeight is persisted alongside blockHash and echoed back on each
 // returned status so downstream SSE/webhook consumers always see the height
 // that anchors the MINED transition (issue #87 / F-029).
-func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
+func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
 	if len(txids) == 0 {
 		return nil, nil, nil
 	}
@@ -1132,6 +1132,9 @@ func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeig
 	//     anchor to orphaned_anchors (models.OrphanedAnchor JSON shape,
 	//     capped at 5 = models.MaxOrphanedAnchors, consecutive duplicates
 	//     collapsed) so the orphaned block's proof stays auditable.
+	//   - onlyChanged ($6) leaves rows already MINED on this block and height
+	//     out of the UPDATE (see store.Store). The test reads t, the row as
+	//     the UPDATE finds it, not the prev snapshot.
 	const q = `
 WITH prev AS (
   SELECT txid, status, timestamp_at, block_hash, block_height, orphaned_anchors
@@ -1164,8 +1167,10 @@ SET status=$1, block_hash=$2, block_height=$3, timestamp_at=$4,
     END
 FROM prev
 WHERE t.txid = prev.txid AND t.status <> 'IMMUTABLE'
+  AND NOT ($6::boolean AND t.status = 'MINED'
+           AND t.block_hash IS NOT DISTINCT FROM $2 AND t.block_height IS NOT DISTINCT FROM $3)
 RETURNING t.txid, prev.status, prev.timestamp_at, prev.block_hash, prev.block_height`
-	rows, err := s.pool.Query(ctx, q, string(models.StatusMined), blockHash, int64(blockHeight), now, txids) //nolint:gosec // block height fits in int64
+	rows, err := s.pool.Query(ctx, q, string(models.StatusMined), blockHash, int64(blockHeight), now, txids, onlyChanged) //nolint:gosec // block height fits in int64
 	if err != nil {
 		return nil, nil, fmt.Errorf("set mined: %w", err)
 	}

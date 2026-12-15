@@ -82,7 +82,7 @@ func seedMined(t *testing.T, st store.Store, blockHash string, height uint64, tx
 			t.Fatalf("seed %s: %v", id, err)
 		}
 	}
-	if _, _, err := st.SetMinedByTxIDs(ctx, blockHash, height, txids); err != nil {
+	if _, _, err := st.SetMinedByTxIDs(ctx, blockHash, height, txids, false); err != nil {
 		t.Fatalf("seed mined: %v", err)
 	}
 }
@@ -362,7 +362,7 @@ func TestReconciler_DeferCapParksByDefault(t *testing.T) {
 
 	// The txs were left in place, so once the canonical block IS processed
 	// (its BUMP stored → normal mine path), they re-anchor to canonical.
-	if _, _, err := st.SetMinedByTxIDs(ctx, recCanonical, 10, []string{recShared1}); err != nil {
+	if _, _, err := st.SetMinedByTxIDs(ctx, recCanonical, 10, []string{recShared1}, false); err != nil {
 		t.Fatalf("SetMinedByTxIDs (build-path re-anchor): %v", err)
 	}
 	if got := statusOf(t, st, recShared1); got.Status != models.StatusMined || got.BlockHash != recCanonical {
@@ -670,7 +670,7 @@ func (h *hookedStore) GetBUMP(ctx context.Context, blockHash string) (uint64, []
 	return h.Store.GetBUMP(ctx, blockHash)
 }
 
-func (h *hookedStore) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
+func (h *hookedStore) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
 	if fn := h.beforeMined; fn != nil {
 		h.beforeMined = nil
 		fn(ctx)
@@ -682,7 +682,7 @@ func (h *hookedStore) SetMinedByTxIDs(ctx context.Context, blockHash string, blo
 	if h.failMined {
 		return nil, nil, errors.New("injected: store unavailable")
 	}
-	return h.Store.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids)
+	return h.Store.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids, onlyChanged)
 }
 
 func (h *hookedStore) DeleteStumpsByBlockHash(ctx context.Context, blockHash string) error {
@@ -1272,7 +1272,7 @@ type failedMineStore struct {
 }
 
 func (s *failedMineStore) SetMinedByTxIDs(
-	_ context.Context, _ string, _ uint64, _ []string,
+	_ context.Context, _ string, _ uint64, _ []string, _ bool,
 ) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
 	return nil, nil, errors.New("primary stepped down before any row landed")
 }
@@ -1339,12 +1339,12 @@ type blockFailMineStore struct {
 }
 
 func (s *blockFailMineStore) SetMinedByTxIDs(
-	ctx context.Context, blockHash string, blockHeight uint64, txids []string,
+	ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool,
 ) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
 	if blockHash == s.failFor {
 		return nil, nil, errors.New("primary stepped down before any row landed")
 	}
-	return s.Store.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids)
+	return s.Store.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids, onlyChanged)
 }
 
 // TestReconciler_PartialNeighborhoodReanchorDoesNotRevert: the same invariant
