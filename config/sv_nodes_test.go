@@ -10,6 +10,23 @@ import (
 )
 
 func TestLoad_SVNodesDefaults(t *testing.T) {
+	sv := loadSVNodes(t)
+	if !sv.Enabled {
+		t.Error("sv_nodes.enabled should default to true")
+	}
+	if sv.Crawler.Workers != 16 || sv.Crawler.ReprobeIntervalSeconds != 1800 || sv.Crawler.MaxBackoffSeconds != 86400 ||
+		sv.Crawler.PruneAfterHours != 168 || sv.Crawler.MaxTracked != 5000 {
+		t.Errorf("crawler defaults = %+v", sv.Crawler)
+	}
+	if sv.Relay.Peers != 8 || sv.Relay.QueueSize != 1000 || sv.Relay.CacheTTLSeconds != 120 || sv.Relay.CacheMaxBytes != 64<<20 {
+		t.Errorf("relay defaults = %+v", sv.Relay)
+	}
+}
+
+// loadSVNodes runs Load against a minimal config file, so env overrides set
+// by the caller are applied the way the binary applies them.
+func loadSVNodes(t *testing.T) SVNodesConfig {
+	t.Helper()
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
@@ -25,16 +42,21 @@ func TestLoad_SVNodesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	sv := cfg.SVNodes
-	if !sv.Enabled {
-		t.Error("sv_nodes.enabled should default to true")
+	return cfg.SVNodes
+}
+
+func TestLoad_SVNodesEnvStaticPeers(t *testing.T) {
+	t.Setenv("BSV_BROADCASTER_SV_NODES_STATIC_PEERS", "a:1,b:2")
+	sv := loadSVNodes(t)
+	if len(sv.StaticPeers) != 2 || sv.StaticPeers[0] != "a:1" || sv.StaticPeers[1] != "b:2" {
+		t.Fatalf("static_peers = %q, want [a:1 b:2]", sv.StaticPeers)
 	}
-	if sv.Crawler.Workers != 16 || sv.Crawler.ReprobeIntervalSeconds != 1800 || sv.Crawler.MaxBackoffSeconds != 86400 ||
-		sv.Crawler.PruneAfterHours != 168 || sv.Crawler.MaxTracked != 5000 {
-		t.Errorf("crawler defaults = %+v", sv.Crawler)
-	}
-	if sv.Relay.Peers != 8 || sv.Relay.QueueSize != 1000 || sv.Relay.CacheTTLSeconds != 120 || sv.Relay.CacheMaxBytes != 64<<20 {
-		t.Errorf("relay defaults = %+v", sv.Relay)
+}
+
+func TestLoad_SVNodesEnvDisabled(t *testing.T) {
+	t.Setenv("BSV_BROADCASTER_SV_NODES_ENABLED", "false")
+	if sv := loadSVNodes(t); sv.Enabled {
+		t.Fatal("BSV_BROADCASTER_SV_NODES_ENABLED=false did not disable sv_nodes")
 	}
 }
 
