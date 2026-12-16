@@ -184,7 +184,7 @@ func TestReconciler_OrphanTxsReminedAfterPostMineTTL_ReanchorToNewBlock(t *testi
 		inN = append(inN, recRebin)
 	}
 	_ = st.InsertBUMP(ctx, recNeighbor, reminedHeight, makeCompoundForTest(t, reminedHeight, inN...))
-	if _, _, err := st.SetMinedByTxIDs(ctx, recNeighbor, reminedHeight, inN); err != nil {
+	if _, _, err := st.SetMinedByTxIDs(ctx, recNeighbor, reminedHeight, inN, false); err != nil {
 		t.Fatalf("build-path mine of N: %v", err)
 	}
 

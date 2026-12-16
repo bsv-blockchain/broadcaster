@@ -1149,7 +1149,7 @@ func (s *Store) ClearRetryState(ctx context.Context, txid string, finalStatus mo
 // Aerospike contract where absent txids are silently skipped. blockHeight is
 // persisted on each row and echoed back on the returned status so SSE/webhook
 // consumers see the same height that anchors the BUMP (issue #87 / F-029).
-func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
+func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -1175,6 +1175,10 @@ func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeig
 		// regress to MINED — a future confirmation-depth promotion must never
 		// be pulled back by a replayed BLOCK_PROCESSED (issue #279 hardening).
 		if !models.StatusMined.CanTransitionFrom(models.Status(existing.Status)) {
+			mu.Unlock()
+			continue
+		}
+		if onlyChanged && minedOn(existing, blockHash, blockHeight) {
 			mu.Unlock()
 			continue
 		}
@@ -1229,6 +1233,11 @@ func (s *Store) SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeig
 		})
 	}
 	return prevs, out, nil
+}
+
+// minedOn reports whether the row is already MINED against this block.
+func minedOn(st *storedStatus, blockHash string, blockHeight uint64) bool {
+	return st.Status == string(models.StatusMined) && st.BlockHash == blockHash && st.BlockHeight == blockHeight
 }
 
 // MarkMerkleRegisteredByTxIDs stamps merkle_registered_at on every existing row

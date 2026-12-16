@@ -188,7 +188,7 @@ func (s *fakeStore) SetStatusByBlockHash(context.Context, string, models.Status)
 }
 func (s *fakeStore) InsertBUMP(context.Context, string, uint64, []byte) error { return nil }
 func (s *fakeStore) GetBUMP(context.Context, string) (uint64, []byte, error)  { return 0, nil, nil }
-func (s *fakeStore) SetMinedByTxIDs(context.Context, string, uint64, []string) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
+func (s *fakeStore) SetMinedByTxIDs(context.Context, string, uint64, []string, bool) ([]*models.TransactionStatus, []*models.TransactionStatus, error) {
 	return nil, nil, nil
 }
 

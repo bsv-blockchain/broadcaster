@@ -183,6 +183,15 @@ func TestRetryRecovery_Conformance(t *testing.T) {
 	})
 }
 
+// A redelivered BLOCK_PROCESSED leaves rows already mined on the block
+// untouched, so SSE clients are not replayed the block on reconnect.
+func TestMinedRedelivery_Conformance(t *testing.T) {
+	storetest.RunMinedRedeliverySuite(t, func(t *testing.T) storetest.MinedRedeliveryBackend {
+		t.Helper()
+		return newTestStore(t)
+	})
+}
+
 // retryRecoveryStore adds the suite's direct read of the persisted
 // retry_reason, which no store read path exposes for a recovered row.
 type retryRecoveryStore struct{ *Store }
@@ -211,4 +220,8 @@ func TestRawTx_Conformance(t *testing.T) {
 		t.Helper()
 		return newTestStore(t)
 	})
+}
+
+func TestSVPeers_Conformance(t *testing.T) {
+	storetest.RunSVPeerSuite(t, func(t *testing.T) storetest.SVPeerBackend { return newTestStore(t) })
 }

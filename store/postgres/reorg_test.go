@@ -36,7 +36,7 @@ func TestSetMinedByTxIDs_SkipsImmutable(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	prevs, mined, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{txid})
+	prevs, mined, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{txid}, false)
 	if err != nil {
 		t.Fatalf("SetMinedByTxIDs: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestSetMinedByTxIDs_ReanchorAppendsOrphanedAnchor(t *testing.T) {
 
 	// Re-anchor A → B at the same height.
 	before := time.Now()
-	if _, mined, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{txid}); err != nil {
+	if _, mined, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{txid}, false); err != nil {
 		t.Fatalf("re-anchor: %v", err)
 	} else if len(mined) != 1 {
 		t.Fatalf("re-anchor returned %d rows, want 1", len(mined))
@@ -103,7 +103,7 @@ func TestSetMinedByTxIDs_ReanchorAppendsOrphanedAnchor(t *testing.T) {
 	}
 
 	// Idempotent replay against the SAME block must not grow history.
-	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{txid}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{txid}, false); err != nil {
 		t.Fatalf("replay: %v", err)
 	}
 	got, _ = s.GetStatus(ctx, txid)
@@ -112,7 +112,7 @@ func TestSetMinedByTxIDs_ReanchorAppendsOrphanedAnchor(t *testing.T) {
 	}
 
 	// Re-anchor back to A: the current anchor (B) joins the history.
-	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-A", 10, []string{txid}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-A", 10, []string{txid}, false); err != nil {
 		t.Fatalf("re-anchor back: %v", err)
 	}
 	got, _ = s.GetStatus(ctx, txid)
@@ -130,7 +130,7 @@ func TestSetMinedByTxIDs_ReanchorAppendsOrphanedAnchor(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{"fresh-tx"}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{"fresh-tx"}, false); err != nil {
 		t.Fatal(err)
 	}
 	fresh, _ := s.GetStatus(ctx, "fresh-tx")
@@ -161,7 +161,7 @@ func TestSetMinedByTxIDs_HistoryCap(t *testing.T) {
 		if i%2 == 1 {
 			next = "cap-B"
 		}
-		if _, _, err := s.SetMinedByTxIDs(ctx, next, 10, []string{txid}); err != nil {
+		if _, _, err := s.SetMinedByTxIDs(ctx, next, 10, []string{txid}, false); err != nil {
 			t.Fatalf("re-anchor %d → %s: %v", i, next, err)
 		}
 		last = next
@@ -275,7 +275,7 @@ func TestSetStatusByBlockHash_SkipsConcurrentlyReanchoredRow(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	// Concurrent re-anchor to the canonical block.
-	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{txid}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{txid}, false); err != nil {
 		t.Fatalf("re-anchor: %v", err)
 	}
 
@@ -328,7 +328,7 @@ func TestGetTxIDsByBlockHash(t *testing.T) {
 	}
 
 	// Re-anchor one row to blk-B — it must leave blk-A's set.
-	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{"ba-2"}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, "blk-B", 10, []string{"ba-2"}, false); err != nil {
 		t.Fatalf("re-anchor: %v", err)
 	}
 	got, err = s.GetTxIDsByBlockHash(ctx, "blk-A")
@@ -572,13 +572,13 @@ func TestGetStatus_EnrichesOrphanedProofPaths(t *testing.T) {
 	}
 	// Mine into blockA (whose compound BUMP is retained), then re-anchor to
 	// blockB so blockA lands in the orphaned-anchor history.
-	if _, _, err := s.SetMinedByTxIDs(ctx, blockA, 900010, []string{txid}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, blockA, 900010, []string{txid}, false); err != nil {
 		t.Fatalf("mine @A: %v", err)
 	}
 	if err := s.InsertBUMP(ctx, blockA, 900010, blk.BumpBytes); err != nil {
 		t.Fatalf("InsertBUMP: %v", err)
 	}
-	if _, _, err := s.SetMinedByTxIDs(ctx, blockB, 900010, []string{txid}); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, blockB, 900010, []string{txid}, false); err != nil {
 		t.Fatalf("re-anchor @B: %v", err)
 	}
 

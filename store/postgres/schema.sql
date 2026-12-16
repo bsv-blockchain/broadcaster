@@ -243,6 +243,27 @@ CREATE INDEX IF NOT EXISTS idx_pp_last_seen ON peer_policies(last_seen);
 ALTER TABLE peer_policies ADD COLUMN IF NOT EXISTS max_tx_size_policy     BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE peer_policies ADD COLUMN IF NOT EXISTS max_script_size_policy BIGINT NOT NULL DEFAULT 0;
 
+-- SV nodes tracked by the svnode crawler (p2p-client) and read by every
+-- propagation pod's relay pool. Times are Unix ms, 0 = never, the encoding
+-- every backend shares.
+CREATE TABLE IF NOT EXISTS sv_peers (
+    addr                 TEXT PRIMARY KEY,
+    network              TEXT NOT NULL,
+    source               TEXT NOT NULL,
+    state                TEXT NOT NULL,
+    user_agent           TEXT NOT NULL DEFAULT '',
+    protocol_version     BIGINT NOT NULL DEFAULT 0,
+    services             BIGINT NOT NULL DEFAULT 0,
+    start_height         INTEGER NOT NULL DEFAULT 0,
+    first_seen_ms        BIGINT NOT NULL DEFAULT 0,
+    last_attempt_ms      BIGINT NOT NULL DEFAULT 0,
+    last_success_ms      BIGINT NOT NULL DEFAULT 0,
+    next_attempt_ms      BIGINT NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    handshake_latency_ms BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_svp_network ON sv_peers(network);
+
 -- API keys (rate-limiting design, 2026-10-21). Only the SHA-256 of the full
 -- key is stored; hash is the lookup path on every authenticated request.
 CREATE TABLE IF NOT EXISTS api_keys (

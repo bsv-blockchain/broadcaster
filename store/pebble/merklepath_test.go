@@ -30,7 +30,7 @@ func TestEnrichMerklePath_VerifiesAndCaches(t *testing.T) {
 			t.Fatalf("seed %s: %v", txid, err)
 		}
 	}
-	if _, _, err := s.SetMinedByTxIDs(ctx, mpTestBlockHash, 900001, blk.Txids); err != nil {
+	if _, _, err := s.SetMinedByTxIDs(ctx, mpTestBlockHash, 900001, blk.Txids, false); err != nil {
 		t.Fatalf("SetMinedByTxIDs: %v", err)
 	}
 	if err := s.InsertBUMP(ctx, mpTestBlockHash, 900001, blk.BumpBytes); err != nil {

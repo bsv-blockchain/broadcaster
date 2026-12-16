@@ -35,6 +35,7 @@ const (
 	idxDHLastSeen      = "dh_last_seen"
 	idxPPNetwork       = "pp_network"
 	idxPPLastSeen      = "pp_last_seen"
+	idxSVPNetwork      = "svp_network"
 	idxBumpsBlockHash  = "bumps_block_hash"
 	idxStumpsBlockHash = "stumps_block_hash_subtree"
 	idxStumpManifests  = "stump_manifest_block_hash"
@@ -175,6 +176,9 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 		{s.peers, []mongo.IndexModel{
 			idx(idxPPNetwork, bson.D{{Key: fNetwork, Value: 1}}),
 			idx(idxPPLastSeen, bson.D{{Key: fLastSeen, Value: 1}}),
+		}},
+		{s.svPeers, []mongo.IndexModel{
+			idx(idxSVPNetwork, bson.D{{Key: fNetwork, Value: 1}}),
 		}},
 		{s.stumps.manifests, []mongo.IndexModel{
 			idx(idxStumpManifests, bson.D{{Key: fBlockHash, Value: 1}, {Key: fSubtreeIndex, Value: 1}}),

@@ -24,6 +24,7 @@ const (
 	bucketStumps         = "stumps"
 	collAPIKeys          = "api_keys"
 	collAPIQuota         = "api_quota"
+	collSVPeers          = "sv_peers"
 )
 
 // Field names. Every filter and update spells fields through these so a typo
@@ -482,6 +483,55 @@ func (d peerPolicyDoc) toModel() store.PeerPolicy {
 		MaxTxSizePolicy:     u64(d.MaxTxSizePolicy),
 		MaxScriptSizePolicy: u64(d.MaxScriptSizePolicy),
 		LastSeen:            d.LastSeen,
+	}
+}
+
+// svPeerDoc is the sv_peers collection document. Times are Unix ms with 0 =
+// never, the encoding every backend shares.
+type svPeerDoc struct {
+	Addr                string `bson:"_id"`
+	Network             string `bson:"network"`
+	Source              string `bson:"source"`
+	State               string `bson:"state"`
+	UserAgent           string `bson:"user_agent"`
+	ProtocolVersion     int64  `bson:"protocol_version"`
+	Services            int64  `bson:"services"`
+	StartHeight         int32  `bson:"start_height"`
+	FirstSeenMs         int64  `bson:"first_seen_ms"`
+	LastAttemptMs       int64  `bson:"last_attempt_ms"`
+	LastSuccessMs       int64  `bson:"last_success_ms"`
+	NextAttemptMs       int64  `bson:"next_attempt_ms"`
+	ConsecutiveFailures int    `bson:"consecutive_failures"`
+	HandshakeLatencyMs  int64  `bson:"handshake_latency_ms"`
+}
+
+func svPeerToDoc(p store.SVPeer) svPeerDoc {
+	return svPeerDoc{
+		Addr: p.Addr, Network: p.Network, Source: p.Source, State: p.State, UserAgent: p.UserAgent,
+		ProtocolVersion:     int64(p.ProtocolVersion),
+		Services:            int64(p.Services), //nolint:gosec // bounded by SVPeer.Validate
+		StartHeight:         p.StartHeight,
+		FirstSeenMs:         store.UnixMilliOrZero(p.FirstSeen),
+		LastAttemptMs:       store.UnixMilliOrZero(p.LastAttempt),
+		LastSuccessMs:       store.UnixMilliOrZero(p.LastSuccess),
+		NextAttemptMs:       store.UnixMilliOrZero(p.NextAttemptAt),
+		ConsecutiveFailures: p.ConsecutiveFailures,
+		HandshakeLatencyMs:  p.HandshakeLatencyMs,
+	}
+}
+
+func (d svPeerDoc) toModel() store.SVPeer {
+	return store.SVPeer{
+		Addr: d.Addr, Network: d.Network, Source: d.Source, State: d.State, UserAgent: d.UserAgent,
+		ProtocolVersion:     uint32(d.ProtocolVersion), //nolint:gosec // written from a uint32
+		Services:            u64(d.Services),
+		StartHeight:         d.StartHeight,
+		FirstSeen:           store.TimeFromUnixMilli(d.FirstSeenMs),
+		LastAttempt:         store.TimeFromUnixMilli(d.LastAttemptMs),
+		LastSuccess:         store.TimeFromUnixMilli(d.LastSuccessMs),
+		NextAttemptAt:       store.TimeFromUnixMilli(d.NextAttemptMs),
+		ConsecutiveFailures: d.ConsecutiveFailures,
+		HandshakeLatencyMs:  d.HandshakeLatencyMs,
 	}
 }
 
