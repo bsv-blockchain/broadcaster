@@ -137,6 +137,14 @@ bump_builder:
   # Cap on DataHub /block/<hash> response bodies (bytes). Default 1 GiB.
   # Mitigates F-007. datahub_max_block_bytes: 1073741824
 
+# SV node tracking and relay (see docs/sv-nodes.md). teratestnet has no SV
+# node DNS seeds, so with the defaults below there is nothing to track or
+# relay to: list SV nodes in static_peers to use it here, or set
+# enabled: false to switch it off.
+# sv_nodes:
+#   enabled: true
+#   static_peers: []   # host:port SV nodes to track and relay to
+
 # propagation:
 #   # Per-endpoint circuit-breaker for datahub URLs. Bad peers are sidelined
 #   # after `failure_threshold` consecutive failures and re-probed every
