@@ -124,6 +124,9 @@ type Propagator struct {
 	leaser         store.Leaser
 	teranodeClient *teranode.Client
 	merkleClient   merkleservice.Service // nil when no merkle_service endpoint is configured
+	// relayer receives Teranode-accepted txs for SV node relay; nil when
+	// sv_nodes is disabled. See SetRelayer.
+	relayer Relayer
 	// consumer is written by Start (after kafka.NewConsumerGroup returns) and
 	// read by Stop. atomic.Pointer makes that handoff race-free without
 	// needing a mutex: in tests the harness can call Stop concurrently with
@@ -2827,13 +2830,24 @@ func (p *Propagator) schedulePendingRetry(ctx context.Context, txid string, rawT
 // cfg.Propagation.MaxParallelChunks (see Propagator.maxParallelChunks);
 // defaults to defaultMaxParallelChunks.
 
-// broadcastInChunks splits a batch into chunks bounded by both
+// broadcastInChunks broadcasts to Teranode (broadcastChunksToTeranode) and
+// then hands the txs any Teranode accepted to the SV relay. Both the batch
+// path and the reaper's rebroadcast go through here, so a tx accepted only on
+// a retry is still relayed. Narrowed re-broadcasts happen inside
+// broadcastChunksToTeranode and are not relayed twice.
+func (p *Propagator) broadcastInChunks(ctx context.Context, batch []propagationMsg, rawTxs [][]byte) []txResult {
+	results := p.broadcastChunksToTeranode(ctx, batch, rawTxs)
+	p.relayAccepted(rawTxs, results)
+	return results
+}
+
+// broadcastChunksToTeranode splits a batch into chunks bounded by both
 // p.teranodeBatchCap transactions and p.teranodeBatchBytesCap payload bytes
 // (see planChunks) and broadcasts each via /txs. Chunks run in parallel
 // bounded by p.maxParallelChunks so a large flush doesn't serialize behind
 // one slow endpoint. Returns per-tx results in the same order as the input.
 // Precondition: len(batch) == len(rawTxs), index-aligned.
-func (p *Propagator) broadcastInChunks(ctx context.Context, batch []propagationMsg, rawTxs [][]byte) []txResult {
+func (p *Propagator) broadcastChunksToTeranode(ctx context.Context, batch []propagationMsg, rawTxs [][]byte) []txResult {
 	results := make([]txResult, len(batch))
 	chunks := planChunks(rawTxs, p.teranodeBatchCap, p.teranodeBatchBytesCap)
 
