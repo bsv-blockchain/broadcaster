@@ -127,6 +127,7 @@ type Store struct {
 	leases    *mongo.Collection
 	datahubs  *mongo.Collection
 	peers     *mongo.Collection
+	svPeers   *mongo.Collection
 	apiKeys   *mongo.Collection
 	apiQuota  *mongo.Collection
 	// bumps / stumps are the GridFS buckets with the manifest collections
@@ -292,6 +293,7 @@ func newWithClient(client *mongo.Client, database string, cfg config.Mongo) *Sto
 		leases:    db.Collection(collLeases),
 		datahubs:  db.Collection(collDatahubEndpoints),
 		peers:     db.Collection(collPeerPolicies),
+		svPeers:   db.Collection(collSVPeers),
 		apiKeys:   db.Collection(collAPIKeys),
 		apiQuota:  db.Collection(collAPIQuota),
 		bumps: blobBucket{

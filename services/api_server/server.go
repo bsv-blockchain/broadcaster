@@ -130,6 +130,13 @@ type Server struct {
 	policyMu        sync.Mutex
 	policyByURL     map[string]*store.EndpointPolicy
 	policyFetchedAt time.Time
+
+	// svMu/svCounts/svFetchedAt cache tracked SV-peer counts by state for
+	// /health's sv_nodes block (see svNodes), on the same TTL and for the
+	// same reason as the tip height and policy caches above.
+	svMu        sync.Mutex
+	svFetchedAt time.Time
+	svCounts    map[string]int
 }
 
 // submissionRecord is the in-memory payload the async recorder consumes.

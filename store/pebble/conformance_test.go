@@ -153,3 +153,11 @@ func TestRawTx_Conformance(t *testing.T) {
 		return newTestStore(t)
 	})
 }
+
+// sv_peers: the table the svnode tracker writes and every relay pool reads.
+func TestSVPeers_Conformance(t *testing.T) {
+	storetest.RunSVPeerSuite(t, func(t *testing.T) storetest.SVPeerBackend {
+		t.Helper()
+		return newTestStore(t)
+	})
+}

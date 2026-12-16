@@ -40,6 +40,15 @@ spec:
               value: "aerospike-0.aerospike.arcade.svc.cluster.local:3000"
             - name: BSV_BROADCASTER_STORE_AEROSPIKE_NAMESPACE
               value: "arcade"
+            # SV relay memory: the relay queue and the getdata cache are two
+            # independent caps of cache_max_bytes each, so the pool can hold
+            # ~2x that in raw tx bytes, plus decoded wire.MsgTx overhead in
+            # the cache (several times the wire size for small txs). The
+            # 64 MiB default could reach a few hundred MiB in the worst case,
+            # too close to the 256Mi limit below; 16 MiB keeps it well
+            # inside. Raise both together if you need a larger cache.
+            - name: BSV_BROADCASTER_SV_NODES_RELAY_CACHE_MAX_BYTES
+              value: "16777216"
             # HOST_IP feeds OTEL_EXPORTER_OTLP_ENDPOINT below to reach the
             # node-local OTLP collector via the Kubernetes downward API; it
             # MUST be defined before its $(HOST_IP) use. Telemetry itself

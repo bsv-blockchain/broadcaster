@@ -190,6 +190,29 @@ p2p:
   # hostnames (e.g. a peer announcing its cluster-internal service name) are
   # rejected regardless. Statically configured datahub_urls are never validated.
 
+# SV node tracking and relay. On by default. p2p-client mode crawls the
+# legacy network (DNS seeds + addr gossip) into the shared sv_peers table;
+# propagation mode relays every Teranode-accepted tx to `relay.peers` SV
+# nodes. Relay is best-effort and never changes a tx's status. Needs egress
+# to TCP 8333 (mainnet) / 18333 (testnet). Teranode-only networks
+# (teratestnet, tstn) have no SV seeds: list static_peers or the tracker idles.
+sv_nodes:
+  enabled: true
+  static_peers: []        # host:port; always tracked, never pruned
+  dns_seeds: []           # override the network's default seeds
+  allow_private: false    # admit private/loopback addresses (regtest/labs only)
+  crawler:
+    workers: 16
+    reprobe_interval_seconds: 1800
+    max_backoff_seconds: 86400
+    prune_after_hours: 168
+    max_tracked: 5000
+  relay:
+    peers: 8              # outbound SV connections per propagation pod; 0 = no relay
+    queue_size: 1000      # accepted-tx batches buffered; full queue drops
+    cache_ttl_seconds: 120
+    cache_max_bytes: 67108864   # caps the queue and the cache each (~2x resident); mind the pod memory limit
+
 health:
   port: 8081
 
