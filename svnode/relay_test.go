@@ -3,6 +3,7 @@ package svnode
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -363,4 +364,74 @@ func TestRelayPool_ReadyDoesNotWaitOnStore(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("ready waited on the sv_peers read")
 	}
+}
+
+// gatedConn holds every Write while the test holds gate's write lock, like a
+// peer that stops reading what we send.
+type gatedConn struct {
+	net.Conn
+
+	gate *sync.RWMutex
+}
+
+func (c gatedConn) Write(b []byte) (int, error) {
+	c.gate.RLock()
+	defer c.gate.RUnlock()
+	return c.Conn.Write(b)
+}
+
+// TestRelayPool_ServeWaitsForWrites: a peer that keeps sending getdata but
+// never reads must not grow our send queue. serve waits for each reply to
+// reach the wire, so while our writes are stuck only the first getdata is
+// answered; the rest are served once writes flow again.
+func TestRelayPool_ServeWaitsForWrites(t *testing.T) {
+	node := startFakeNode(t, func(f *fakeNode) { f.fetch = false })
+	st := newMemPeerStore()
+	_ = st.UpsertSVPeer(context.Background(), store.SVPeer{
+		Addr: node.addr(), Network: "regtest", Source: store.SVPeerSourceStatic, State: store.SVPeerStateReachable,
+	})
+	cfg := config.SVNodesConfig{
+		Enabled: true, AllowPrivate: true,
+		Relay: config.SVRelayConfig{Peers: 1, QueueSize: 16, CacheTTLSeconds: 60, CacheMaxBytes: 1 << 20},
+	}
+	r := newRelayPool(cfg, "regtest", testParams, zap.NewNop(), st)
+	r.maintainEvery = 50 * time.Millisecond
+	r.allowSelfConnect = true
+	var gate sync.RWMutex
+	var d net.Dialer
+	r.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := d.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return gatedConn{Conn: conn, gate: &gate}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = r.Start(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	eventually(t, "relay connection", func() bool { return r.connected() == 1 })
+
+	r.Relay([][]byte{efBytes(t, sampleTx(t))})
+	eventually(t, "tx announced", func() bool { invs, _, _ := node.snapshot(); return len(invs) == 1 })
+	invs, _, _ := node.snapshot()
+
+	gate.Lock()
+	var unlock sync.Once
+	release := func() { unlock.Do(gate.Unlock) }
+	t.Cleanup(release) // runs before the pool's cleanup, so shutdown can't hang on a held write
+
+	const requests = 5
+	before := relayOutcome("served")
+	for i := 0; i < requests; i++ {
+		node.requestUnknown(invs[0])
+	}
+	eventually(t, "first getdata served", func() bool { return relayOutcome("served")-before >= 1 })
+	time.Sleep(200 * time.Millisecond) // the other getdatas would be answered by now
+	if got := relayOutcome("served") - before; got != 1 {
+		t.Fatalf("served %v getdata replies while writes were stuck, want 1", got)
+	}
+
+	release()
+	eventually(t, "every getdata served", func() bool { _, received, _ := node.snapshot(); return len(received) == requests })
 }

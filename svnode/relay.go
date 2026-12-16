@@ -331,21 +331,58 @@ func (r *RelayPool) announce(raws [][]byte) {
 
 // serve answers getdata from the cache; anything else is notfound. It runs
 // on the peer's read goroutine, doing O(len(InvList)) cache lookups.
-func (r *RelayPool) serve(p *peer.Peer, m *wire.MsgGetData) {
+//
+// Like Teranode's own peer server, it waits for each reply to reach the wire
+// before queueing the next, and returns only once the last has: the legacy
+// peer's send queue is an unbounded list, so a peer that keeps sending
+// getdata but never reads would otherwise grow it without limit in the
+// memory-constrained propagation pod. Blocking here stops us reading from
+// that peer instead, and PeerProcessingTimeout disconnects one that stalls.
+// gone closes once the peer has disconnected.
+func (r *RelayPool) serve(p *peer.Peer, m *wire.MsgGetData, gone <-chan struct{}) {
+	var prev chan struct{}
+	// queue sends msg once the previous reply is on the wire, keeping one
+	// reply in flight. It reports false once the peer is gone.
+	queue := func(msg wire.Message) bool {
+		// Buffered: QueueMessage signals a disconnected peer from its own
+		// goroutine, which must not block once we have stopped listening.
+		sent := make(chan struct{}, 1)
+		p.QueueMessage(msg, sent)
+		ok := waitSent(prev, gone)
+		prev = sent
+		return ok
+	}
 	nf := wire.NewMsgNotFound()
 	for _, iv := range m.InvList {
 		if iv.Type == wire.InvTypeTx {
 			if tx, ok := r.cache.Get(iv.Hash); ok {
-				p.QueueMessage(tx, nil)
 				metrics.SVRelayTxsTotal.WithLabelValues("served").Inc()
+				if !queue(tx) {
+					return
+				}
 				continue
 			}
 			metrics.SVRelayTxsTotal.WithLabelValues("notfound").Inc()
 		}
 		_ = nf.AddInvVect(iv)
 	}
-	if len(nf.InvList) > 0 {
-		p.QueueMessage(nf, nil)
+	if len(nf.InvList) > 0 && !queue(nf) {
+		return
+	}
+	waitSent(prev, gone)
+}
+
+// waitSent waits for a queued message's done signal (nil: nothing queued),
+// reporting false if the peer goes away first.
+func waitSent(sent <-chan struct{}, gone <-chan struct{}) bool {
+	if sent == nil {
+		return true
+	}
+	select {
+	case <-sent:
+		return true
+	case <-gone:
+		return false
 	}
 }
 
@@ -466,7 +503,7 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 	var once sync.Once
 	listeners := peer.MessageListeners{
 		OnVerAck:    func(*peer.Peer, *wire.MsgVerAck) { once.Do(func() { close(ready) }) },
-		OnGetData:   func(p *peer.Peer, m *wire.MsgGetData) { r.serve(p, m) },
+		OnGetData:   func(p *peer.Peer, m *wire.MsgGetData) { r.serve(p, m, c.done) },
 		OnFeeFilter: func(_ *peer.Peer, m *wire.MsgFeeFilter) { c.feeFilter.Store(m.MinFee) },
 		OnReject: func(_ *peer.Peer, m *wire.MsgReject) {
 			c.rejects.Add(1)
