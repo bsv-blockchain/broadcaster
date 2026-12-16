@@ -1485,7 +1485,7 @@ var SVPeers = promauto.NewGaugeVec(prometheus.GaugeOpts{
 var SVCrawlerProbesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "bsv_broadcaster_sv_crawler_probes_total",
 	Help: "SV node handshake probes by outcome.",
-}, []string{labelOutcome})
+}, []string{labelOutcome}) // reachable, incompatible, failed
 
 // SVRelayConnected reports this propagation pod's live SV relay connections.
 var SVRelayConnected = promauto.NewGauge(prometheus.GaugeOpts{
@@ -1499,7 +1499,7 @@ var SVRelayConnected = promauto.NewGauge(prometheus.GaugeOpts{
 var SVRelayTxsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "bsv_broadcaster_sv_relay_txs_total",
 	Help: "SV relay transaction events by outcome.",
-}, []string{labelOutcome})
+}, []string{labelOutcome}) // announced, served, notfound, dropped_queue, dropped_peer_queue, convert_error, below_feefilter
 
 // SVRelayRejectsTotal counts reject messages from SV peers by reject code.
 // Informational only: SV rejects never change a transaction's status.

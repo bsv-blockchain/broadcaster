@@ -51,15 +51,19 @@ func TestValidate_SVNodes(t *testing.T) {
 		mutate  func(*SVNodesConfig)
 		wantErr bool
 	}{
-		"defaults":             {func(*SVNodesConfig) {}, false},
-		"disabled ignores bad": {func(s *SVNodesConfig) { s.Enabled = false; s.Crawler.Workers = 0 }, false},
-		"static host:port":     {func(s *SVNodesConfig) { s.StaticPeers = []string{"sv.example.com:8333", "203.0.113.1:8333"} }, false},
-		"static without port":  {func(s *SVNodesConfig) { s.StaticPeers = []string{"sv.example.com"} }, true},
-		"zero workers":         {func(s *SVNodesConfig) { s.Crawler.Workers = 0 }, true},
-		"negative relay peers": {func(s *SVNodesConfig) { s.Relay.Peers = -1 }, true},
-		"zero queue":           {func(s *SVNodesConfig) { s.Relay.QueueSize = 0 }, true},
-		"zero cache ttl":       {func(s *SVNodesConfig) { s.Relay.CacheTTLSeconds = 0 }, true},
-		"zero max tracked":     {func(s *SVNodesConfig) { s.Crawler.MaxTracked = 0 }, true},
+		"defaults":                      {func(*SVNodesConfig) {}, false},
+		"disabled ignores bad":          {func(s *SVNodesConfig) { s.Enabled = false; s.Crawler.Workers = 0 }, false},
+		"static host:port":              {func(s *SVNodesConfig) { s.StaticPeers = []string{"sv.example.com:8333", "203.0.113.1:8333"} }, false},
+		"static without port":           {func(s *SVNodesConfig) { s.StaticPeers = []string{"sv.example.com"} }, true},
+		"zero workers":                  {func(s *SVNodesConfig) { s.Crawler.Workers = 0 }, true},
+		"zero reprobe_interval_seconds": {func(s *SVNodesConfig) { s.Crawler.ReprobeIntervalSeconds = 0 }, true},
+		"zero max_backoff_seconds":      {func(s *SVNodesConfig) { s.Crawler.MaxBackoffSeconds = 0 }, true},
+		"zero prune_after_hours":        {func(s *SVNodesConfig) { s.Crawler.PruneAfterHours = 0 }, true},
+		"negative relay peers":          {func(s *SVNodesConfig) { s.Relay.Peers = -1 }, true},
+		"zero queue":                    {func(s *SVNodesConfig) { s.Relay.QueueSize = 0 }, true},
+		"zero cache_ttl_seconds":        {func(s *SVNodesConfig) { s.Relay.CacheTTLSeconds = 0 }, true},
+		"zero cache_max_bytes":          {func(s *SVNodesConfig) { s.Relay.CacheMaxBytes = 0 }, true},
+		"zero max tracked":              {func(s *SVNodesConfig) { s.Crawler.MaxTracked = 0 }, true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

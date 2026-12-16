@@ -2267,16 +2267,22 @@ func validateSVNodes(sv SVNodesConfig) error {
 	switch {
 	case sv.Crawler.Workers <= 0:
 		return fmt.Errorf("sv_nodes.crawler.workers must be positive, got %d", sv.Crawler.Workers)
-	case sv.Crawler.ReprobeIntervalSeconds <= 0 || sv.Crawler.MaxBackoffSeconds <= 0 || sv.Crawler.PruneAfterHours <= 0:
-		return fmt.Errorf("sv_nodes.crawler intervals must be positive")
+	case sv.Crawler.ReprobeIntervalSeconds <= 0:
+		return fmt.Errorf("sv_nodes.crawler.reprobe_interval_seconds must be positive, got %d", sv.Crawler.ReprobeIntervalSeconds)
+	case sv.Crawler.MaxBackoffSeconds <= 0:
+		return fmt.Errorf("sv_nodes.crawler.max_backoff_seconds must be positive, got %d", sv.Crawler.MaxBackoffSeconds)
+	case sv.Crawler.PruneAfterHours <= 0:
+		return fmt.Errorf("sv_nodes.crawler.prune_after_hours must be positive, got %d", sv.Crawler.PruneAfterHours)
 	case sv.Crawler.MaxTracked <= 0:
 		return fmt.Errorf("sv_nodes.crawler.max_tracked must be positive, got %d", sv.Crawler.MaxTracked)
 	case sv.Relay.Peers < 0:
 		return fmt.Errorf("sv_nodes.relay.peers must not be negative, got %d", sv.Relay.Peers)
 	case sv.Relay.QueueSize <= 0:
 		return fmt.Errorf("sv_nodes.relay.queue_size must be positive, got %d", sv.Relay.QueueSize)
-	case sv.Relay.CacheTTLSeconds <= 0 || sv.Relay.CacheMaxBytes <= 0:
-		return fmt.Errorf("sv_nodes.relay cache ttl and size must be positive")
+	case sv.Relay.CacheTTLSeconds <= 0:
+		return fmt.Errorf("sv_nodes.relay.cache_ttl_seconds must be positive, got %d", sv.Relay.CacheTTLSeconds)
+	case sv.Relay.CacheMaxBytes <= 0:
+		return fmt.Errorf("sv_nodes.relay.cache_max_bytes must be positive, got %d", sv.Relay.CacheMaxBytes)
 	}
 	return nil
 }
