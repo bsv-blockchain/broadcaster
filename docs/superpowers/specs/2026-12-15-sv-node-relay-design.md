@@ -110,8 +110,10 @@ some probing; no leader election.
 2. **Dial.** A worker pool (`crawler.workers`, default 16) takes rows with
    `next_attempt_at <= now`, makes one short-lived connection each and
    upserts every `addr` it hears as `unverified`, `source=gossip`. Every
-   address passes `ssrfguard`; private ranges are rejected unless
-   `sv_nodes.allow_private`.
+   gossiped or seeded address must be routable (Teranode `addrmgr` rules,
+   plus no multicast, reserved 240/4 or OnionCat); private ranges are
+   rejected unless `sv_nodes.allow_private`. One probe adds at most 100 new
+   addresses. Static peers are operator-trusted and stored as written.
 3. **Classify.**
    - Handshake success → `reachable`, re-probe after
      `crawler.reprobe_interval` (30 m).
@@ -120,10 +122,11 @@ some probing; no leader election.
    - `incompatible` when the peer lacks `NODE_NETWORK` or sends an empty user
      agent; re-probed at `crawler.max_backoff`. Teranode legacy listeners
      count as `reachable`; relaying to them is redundant but harmless.
-4. **Prune.** Delete rows `unreachable` for longer than
-   `crawler.prune_after` (7 d). Cap total rows at `crawler.max_tracked`
-   (5000), evicting the oldest unreachable first. Static peers are never
-   pruned.
+4. **Prune.** At start and hourly, delete unreachable or incompatible rows
+   not reached for longer than `crawler.prune_after` (7 d). Cap total rows
+   at `crawler.max_tracked` (5000), evicting the oldest non-reachable rows
+   first. Static peers are never pruned; a static peer removed from config
+   is demoted to `gossip` so it can be.
 
 ## Relay protocol per peer
 
@@ -197,7 +200,7 @@ Readiness never depends on SV state.
 
 | Situation | Behaviour |
 |---|---|
-| DNS seed resolution fails | Retry with backoff; keep probing known peers |
+| DNS seed resolution fails | Retry bootstrap after 1 min while the table has nothing usable, else hourly; keep probing known peers |
 | No reachable SV peers | Pool idles; gauge 0; warn log rate-limited to one a minute; propagation unaffected |
 | Peer disconnects / misbehaves | Replace; count the failure against its row |
 | Relay queue full | Drop; `sv_relay_txs_total{outcome="dropped_queue"}` |
