@@ -722,7 +722,8 @@ func BuildServices(d *Deps) []services.Service {
 		// (issue #279). Hosted in the bump-builder mode because it shares
 		// the MINED-publish machinery, the store, and the chaintracks
 		// header source; lease-gated for multi-replica deployments.
-		if rec := bump_builder.NewReconciler(cfg, d.Logger, d.Store, d.Publisher, chainHeader, d.MerkleClient, d.Leaser); rec != nil {
+		if rec := bump_builder.NewReconciler(cfg, d.Logger, d.Store, d.Publisher, chainHeader, d.MerkleClient, d.Leaser,
+			bump_builder.NewDatahubContents(d.TeranodeClient, cfg.BumpBuilder.Reconciler.AbsenceMaxBlockBytes, d.Logger)); rec != nil {
 			svcs = append(svcs, rec)
 		}
 	}

@@ -1,0 +1,211 @@
+package bump
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+
+	btchainhash "github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"go.uber.org/zap"
+)
+
+// DefaultMaxBlockContentBytes caps the subtree bytes FetchVerifiedBlockTxIDs
+// reads for one block: 32 bytes per transaction, so 64 MiB is a block of two
+// million transactions. A larger block is reported as unverifiable rather
+// than read.
+const DefaultMaxBlockContentBytes int64 = 64 * 1024 * 1024
+
+// ErrBlockContentsUnverifiable marks a block whose transaction list could not
+// be read and proven against its header from any DataHub: every endpoint
+// failed, served data that does not hash to the header's merkle root, or the
+// block is over the size cap. It never means "the block does not hold the
+// transaction".
+var ErrBlockContentsUnverifiable = errors.New("block contents unverifiable")
+
+// FetchVerifiedBlockTxIDs returns every transaction id in blockHash, proven
+// against headerMerkleRoot — the merkle root of the block's header as the
+// caller's own chain source (chaintracks) knows it, never one a DataHub
+// reports. Nothing a DataHub serves is trusted:
+//
+//   - the subtree-hash list must hash, with the coinbase-corrected first
+//     subtree and teranode's lift of a short final subtree, to
+//     headerMerkleRoot;
+//   - each subtree's leaves (GET /subtree/<hash>, concatenated 32-byte
+//     hashes) must hash to that subtree's listed root.
+//
+// A set built this way is the block's exact transaction list, so absence
+// from it is proof that the block does not hold a transaction. The coinbase
+// placeholder leaf is not returned. Any failure returns an error wrapping
+// ErrBlockContentsUnverifiable.
+func FetchVerifiedBlockTxIDs(ctx context.Context, datahubURLs []string, blockHash string,
+	headerMerkleRoot *chainhash.Hash, maxContentBytes int64, logger *zap.Logger,
+) (map[chainhash.Hash]struct{}, error) {
+	if headerMerkleRoot == nil {
+		return nil, fmt.Errorf("%w: %s: no header merkle root to verify against", ErrBlockContentsUnverifiable, blockHash)
+	}
+	if maxContentBytes <= 0 {
+		maxContentBytes = DefaultMaxBlockContentBytes
+	}
+	rootMatches := func(_ []chainhash.Hash, served *chainhash.Hash) error {
+		if served == nil || !served.IsEqual(headerMerkleRoot) {
+			return fmt.Errorf("served merkle root %v, header has %s", served, headerMerkleRoot)
+		}
+		return nil
+	}
+	subtreeHashes, coinbaseBUMP, _, err := FetchBlockDataForBUMPWithOptions(ctx, datahubURLs, blockHash, 0, rootMatches, logger)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrBlockContentsUnverifiable, blockHash, err)
+	}
+	if err := verifySubtreeList(subtreeHashes, coinbaseBUMP, headerMerkleRoot); err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrBlockContentsUnverifiable, blockHash, err)
+	}
+
+	txids := make(map[chainhash.Hash]struct{})
+	budget := maxContentBytes
+	for i := range subtreeHashes {
+		leaves, err := fetchVerifiedSubtree(ctx, datahubURLs, subtreeHashes[i], budget)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: subtree %d (%s): %w", ErrBlockContentsUnverifiable, blockHash, i, subtreeHashes[i], err)
+		}
+		budget -= int64(len(leaves)) * chainhash.HashSize
+		for _, h := range leaves {
+			if h == chainhash.Hash(subtreepkg.CoinbasePlaceholder) {
+				continue
+			}
+			txids[h] = struct{}{}
+		}
+	}
+	return txids, nil
+}
+
+// verifySubtreeList proves that subtreeHashes, as a DataHub served them, are
+// the block's subtrees: folded to the block root they give headerMerkleRoot.
+// Teranode lists subtree 0 with the coinbase placeholder as its first leaf,
+// so its root is replaced by the one the (root-reconciled) coinbase BUMP
+// gives, and it lifts a short final subtree's root to the common height
+// before composing the block root; every lift from 0 to the subtree height
+// is tried.
+func verifySubtreeList(subtreeHashes []chainhash.Hash, coinbaseBUMP []byte, headerMerkleRoot *chainhash.Hash) error {
+	n := len(subtreeHashes)
+	if n == 0 {
+		return errors.New("block lists no subtrees")
+	}
+	corrected := correctedSubtree0Root(coinbaseBUMP, n)
+	if corrected == nil {
+		return errors.New("coinbase BUMP gives no subtree-0 root")
+	}
+	if n == 1 {
+		if !corrected.IsEqual(headerMerkleRoot) {
+			return errors.New("the single subtree does not give the header merkle root")
+		}
+		return nil
+	}
+	cbPath, err := transaction.NewMerklePathFromBinary(coinbaseBUMP)
+	if err != nil {
+		return fmt.Errorf("parse coinbase BUMP: %w", err)
+	}
+	internalHeight := len(cbPath.Path) - int(math.Ceil(math.Log2(float64(n))))
+	tops := append([]chainhash.Hash(nil), subtreeHashes...)
+	tops[0] = *corrected
+	lifted := subtreeHashes[n-1]
+	for k := 0; k <= internalHeight; k++ {
+		tops[n-1] = lifted
+		if root := topTreeRoot(tops); root.IsEqual(headerMerkleRoot) {
+			return nil
+		}
+		lifted = *merkleTreeParent(&lifted, &lifted)
+	}
+	return errors.New("subtree list does not give the header merkle root")
+}
+
+// fetchVerifiedSubtree reads one subtree's leaf hashes from the first DataHub
+// that serves leaves hashing to root, reading at most budget bytes.
+func fetchVerifiedSubtree(ctx context.Context, datahubURLs []string, root chainhash.Hash, budget int64) ([]chainhash.Hash, error) {
+	if budget <= 0 {
+		return nil, errors.New("block content size cap reached")
+	}
+	var urlErrors []string
+	for i, base := range datahubURLs {
+		leaves, err := fetchSubtreeLeaves(ctx, base, root, budget)
+		if err == nil {
+			got, rootErr := subtreeRoot(leaves)
+			switch {
+			case rootErr != nil:
+				err = rootErr
+			case !got.IsEqual(&root):
+				err = fmt.Errorf("leaves hash to %s, not the listed root", got)
+			default:
+				return leaves, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		urlErrors = append(urlErrors, fmt.Sprintf("url[%d] %q: %v", i, base, err))
+	}
+	if len(urlErrors) == 0 {
+		return nil, errors.New("no DataHub URLs")
+	}
+	return nil, errors.New(strings.Join(urlErrors, "; "))
+}
+
+// fetchSubtreeLeaves reads GET <base>/subtree/<root>: the subtree's leaf
+// hashes, 32 bytes each, in order.
+func fetchSubtreeLeaves(ctx context.Context, base string, root chainhash.Hash, budget int64) ([]chainhash.Hash, error) {
+	url := fmt.Sprintf("%s/subtree/%s", strings.TrimSuffix(base, "/"), root)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		return nil, fmt.Errorf("GET %s: status %d (body: %s)", url, resp.StatusCode, string(body))
+	}
+	if resp.ContentLength > budget {
+		return nil, fmt.Errorf("GET %s: Content-Length %d exceeds the remaining cap of %d bytes", url, resp.ContentLength, budget)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, budget+1))
+	if err != nil {
+		return nil, fmt.Errorf("GET %s: read body: %w", url, err)
+	}
+	if int64(len(data)) > budget {
+		return nil, fmt.Errorf("GET %s: body exceeds the remaining cap of %d bytes", url, budget)
+	}
+	if len(data) == 0 || len(data)%chainhash.HashSize != 0 {
+		return nil, fmt.Errorf("GET %s: body of %d bytes is not a list of 32-byte hashes", url, len(data))
+	}
+	leaves := make([]chainhash.Hash, len(data)/chainhash.HashSize)
+	for i := range leaves {
+		copy(leaves[i][:], data[i*chainhash.HashSize:])
+	}
+	return leaves, nil
+}
+
+// subtreeRoot is a subtree's merkle root exactly as teranode computes it
+// (go-subtree's BuildMerkleTreeStoreFromBytes).
+func subtreeRoot(leaves []chainhash.Hash) (chainhash.Hash, error) {
+	nodes := make([]subtreepkg.Node, len(leaves))
+	for i := range leaves {
+		nodes[i].Hash = btchainhash.Hash(leaves[i])
+	}
+	store, err := subtreepkg.BuildMerkleTreeStoreFromBytes(nodes)
+	if err != nil {
+		return chainhash.Hash{}, err
+	}
+	if len(*store) == 0 {
+		return chainhash.Hash{}, errors.New("empty subtree")
+	}
+	return chainhash.Hash((*store)[len(*store)-1]), nil
+}

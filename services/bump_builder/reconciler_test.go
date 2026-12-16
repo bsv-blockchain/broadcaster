@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap"
 
+	"github.com/bsv-blockchain/broadcaster/bump"
 	"github.com/bsv-blockchain/broadcaster/config"
 	"github.com/bsv-blockchain/broadcaster/merkleservice"
 	"github.com/bsv-blockchain/broadcaster/metrics"
@@ -123,9 +125,62 @@ func newTestReconciler(st store.Store, pub *capturePublisher, stub *stubChaintra
 		defers:        make(map[string]int),
 		rewatch:       make(map[string]*orphanRewatch),
 		pendingRemine: make(map[string]uint64),
+		contents:      &fakeContents{},
 		now:           time.Now,
 		done:          make(chan struct{}),
 	}
+}
+
+// inCanonical records that a canonical block holds txids, for the
+// reconciler's proof of absence (fakeContents).
+func inCanonical(r *Reconciler, block string, txids ...string) {
+	r.contents.(*fakeContents).set(block, txids...)
+}
+
+// fakeContents is a BlockContentsReader over in-memory block contents. A
+// block with no entry holds none of the tests' txids; one listed in fail is
+// unverifiable.
+type fakeContents struct {
+	mu     sync.Mutex
+	blocks map[string][]string
+	fail   map[string]bool
+	reads  []string
+}
+
+func (f *fakeContents) set(block string, txids ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.blocks == nil {
+		f.blocks = make(map[string][]string)
+	}
+	f.blocks[block] = txids
+}
+
+func (f *fakeContents) setFail(block string, fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail == nil {
+		f.fail = make(map[string]bool)
+	}
+	f.fail[block] = fail
+}
+
+func (f *fakeContents) BlockTxIDs(_ context.Context, block string, _ *sdkchainhash.Hash) (map[sdkchainhash.Hash]struct{}, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads = append(f.reads, block)
+	if f.fail[block] {
+		return nil, fmt.Errorf("%w: %s: test datahub down", bump.ErrBlockContentsUnverifiable, block)
+	}
+	out := make(map[sdkchainhash.Hash]struct{})
+	for _, id := range f.blocks[block] {
+		h, err := sdkchainhash.NewHashFromHex(id)
+		if err != nil {
+			return nil, err
+		}
+		out[*h] = struct{}{}
+	}
+	return out, nil
 }
 
 func statusOf(t *testing.T, st store.Store, txid string) *models.TransactionStatus {
@@ -270,6 +325,8 @@ func TestReconciler_DefersUntilCanonicalBUMPArrives(t *testing.T) {
 	_, _ = st.MarkBlocksOrphaned(ctx, []string{recOrphan}, time.Now())
 
 	r := newTestReconciler(st, pub, stub, nil)
+	// The tx IS in the canonical block; its BUMP is what is missing.
+	inCanonical(r, recCanonical, recShared1)
 	r.tick(ctx)
 
 	if got := statusOf(t, st, recShared1); got.BlockHash != recOrphan {
@@ -338,6 +395,8 @@ func TestReconciler_DeferCapParksByDefault(t *testing.T) {
 	_, _ = st.MarkBlocksOrphaned(ctx, []string{recOrphan}, time.Now())
 
 	r := newTestReconciler(st, pub, stub, func(c *config.ReconcilerConfig) { c.MaxDeferAttempts = 1 })
+	// The tx IS in the canonical block; its BUMP is what is missing.
+	inCanonical(r, recCanonical, recShared1)
 	r.tick(ctx) // defer 1/1
 	r.tick(ctx) // cap reached → PARK (default)
 
@@ -1741,6 +1800,8 @@ func TestReconciler_MalformedCanonicalBUMPDefers(t *testing.T) {
 	}
 
 	r := newTestReconciler(st, pub, stub, nil)
+	// The tx IS in the canonical block; its BUMP is what is missing.
+	inCanonical(r, recCanonical, recShared1)
 	if outcome := r.reconcileBlock(ctx, rows[0]); outcome != "deferred" {
 		t.Fatalf("outcome = %q, want deferred", outcome)
 	}
@@ -2081,6 +2142,8 @@ func TestReconciler_EmptyCanonicalBUMPDefers(t *testing.T) {
 	}
 
 	r := newTestReconciler(st, pub, stub, nil)
+	// The tx IS in the canonical block; its BUMP is what is missing.
+	inCanonical(r, recCanonical, recShared1)
 	withReprocess(r, reprocess)
 	if outcome := r.reconcileBlock(ctx, rows[0]); outcome != "deferred" {
 		t.Fatalf("outcome = %q, want deferred", outcome)

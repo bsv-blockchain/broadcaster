@@ -1125,6 +1125,13 @@ type ReconcilerConfig struct {
 	// searched for the canonical block containing its txs (a deeper reorg
 	// re-bins txs into later blocks). Default 6.
 	NeighborhoodDepth int `mapstructure:"neighborhood_depth"`
+
+	// AbsenceMaxBlockBytes caps the subtree bytes read from DataHubs for one
+	// canonical block when the reconciler proves an orphan's remaining txs
+	// absent from the canonical chain before reverting them (32 bytes per
+	// transaction). A larger block cannot be proven, so its orphan's txs park
+	// instead. 0 => bump.DefaultMaxBlockContentBytes (64 MiB).
+	AbsenceMaxBlockBytes int64 `mapstructure:"absence_max_block_bytes"`
 	// MaxDeferAttempts bounds how many ticks an orphan waits for the
 	// canonical block's BUMP (each defer fires a merkle-service /reprocess
 	// when wired) before falling back to revert-all — safe, because

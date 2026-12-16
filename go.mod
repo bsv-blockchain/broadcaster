@@ -10,6 +10,7 @@ require (
 	github.com/bsv-blockchain/go-chaintracks v1.4.10
 	github.com/bsv-blockchain/go-p2p-message-bus v0.3.6
 	github.com/bsv-blockchain/go-sdk v1.7.12
+	github.com/bsv-blockchain/go-subtree v1.7.1
 	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.7
 	github.com/bsv-blockchain/teranode v0.16.1
 	github.com/cockroachdb/pebble v1.1.5
@@ -80,7 +81,6 @@ require (
 	github.com/bsv-blockchain/go-batcher/v2 v2.1.2 // indirect
 	github.com/bsv-blockchain/go-lockfree-queue v1.2.1 // indirect
 	github.com/bsv-blockchain/go-safe-conversion v1.2.1 // indirect
-	github.com/bsv-blockchain/go-subtree v1.7.1 // indirect
 	github.com/bsv-blockchain/go-tx-map v1.5.2 // indirect
 	github.com/bsv-blockchain/go-wire v1.5.2 // indirect
 	github.com/bytedance/gopkg v0.1.4 // indirect
