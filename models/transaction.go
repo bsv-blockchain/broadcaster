@@ -463,9 +463,8 @@ type UpstreamPolicy struct {
 type UpstreamNodePolicy struct {
 	URL    string `json:"url"`
 	Source string `json:"source"` // "configured" or "discovered"
-	// LastSeen is when the endpoint registry last refreshed this endpoint:
-	// its last node_status announcement, or for a configured URL possibly
-	// the last process start. The policy itself can be older than that.
+	// LastSeen is when the node last announced this policy in node_status.
+	// A node is listed only while that is within observed_fee_ttl_ms.
 	LastSeen time.Time `json:"lastSeen"`
 	// Miner is the coinbase miner tag linked to this node, or empty when no
 	// recent block miner is linked to it.
@@ -512,9 +511,15 @@ type MinerQuorum struct {
 	AttributedBlocks int `json:"attributedBlocks"`
 	CoveredBlocks    int `json:"coveredBlocks"`
 	// NodesCovered and NodesTotal count upstream nodes that accept
-	// MiningFee, and all upstream nodes with a policy.
+	// MiningFee, and all upstream nodes whose policy the quorum counts.
 	NodesCovered int `json:"nodesCovered"`
 	NodesTotal   int `json:"nodesTotal"`
+	// FeeCeiling is the highest advertised rate the quorum counts. Node
+	// announcements are unauthenticated: a node above it is listed but left
+	// out of every rate here, so MiningFee never exceeds it.
+	// NodesAboveCeiling counts those nodes.
+	FeeCeiling        *FeeAmount `json:"feeCeiling,omitempty"`
+	NodesAboveCeiling int        `json:"nodesAboveCeiling"`
 	// Miners lists each miner in the window, most blocks first.
 	Miners []MinerShare `json:"miners"`
 }
@@ -525,9 +530,9 @@ type MinerShare struct {
 	// "unknown" for blocks with no tag.
 	Miner  string `json:"miner"`
 	Blocks int    `json:"blocks"`
-	// MiningFee is the highest fee rate among this miner's linked nodes:
-	// the rate that every one of them accepts. Absent when no upstream node
-	// links to this miner.
+	// MiningFee is the highest fee rate among this miner's linked nodes
+	// under the fee ceiling: the rate that every one of them accepts. Absent
+	// when no such node links to this miner.
 	MiningFee *FeeAmount `json:"miningFee,omitempty"`
 	// Nodes are the URLs of the upstream nodes linked to this miner.
 	Nodes []string `json:"nodes,omitempty"`

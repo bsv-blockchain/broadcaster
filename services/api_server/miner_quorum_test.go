@@ -60,7 +60,7 @@ func TestMinerKey(t *testing.T) {
 }
 
 func TestNodeLinksToMiner(t *testing.T) {
-	maps := []config.MinerNodeMapping{{Name: "/AntPool/", URLContains: []string{"tn.example.org"}}}
+	maps := []config.MinerNodeMapping{{Name: "/AntPool/", Hosts: []string{"tn.example.org"}}}
 	cases := []struct {
 		key, url string
 		want     bool
@@ -80,8 +80,13 @@ func TestNodeLinksToMiner(t *testing.T) {
 		{"bt", "https://bt-node.example/api/v1", false},        // key below minMinerKeyLen
 		{"antpool", "https://TN.example.org/api/v1", true},     // explicit mapping, case-insensitive
 		{"antpool", "https://other.example.org/api/v1", false},
-		{keyTAAL, "https://example.com/taal/api/v1", false}, // path is not the host
-		{keyTAAL, "http://10.0.0.1:8080/api/v1", false},     // an IP has no owner label
+		{"antpool", "https://edge.tn.example.org/api/v1", true},                // a subdomain of a mapped host
+		{"antpool", "https://tn.example.org.attacker.example/api/v1", false},   // mapped host as a prefix of another host
+		{"antpool", "https://attacker.example/tn.example.org/api/v1", false},   // mapped host in the path
+		{"antpool", "https://attacker.example/api/v1?h=tn.example.org", false}, // mapped host in the query
+		{"antpool", "https://xtn.example.org/api/v1", false},                   // suffix without a dot boundary
+		{keyTAAL, "https://example.com/taal/api/v1", false},                    // path is not the host
+		{keyTAAL, "http://10.0.0.1:8080/api/v1", false},                        // an IP has no owner label
 	}
 	for _, c := range cases {
 		if got := nodeLinksToMiner(c.key, c.url, maps); got != c.want {
@@ -186,7 +191,7 @@ func TestComputeMinerQuorum(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			q, _ := computeMinerQuorum(c.blocks, c.nodes, nil, 100, c.threshold)
+			q, _ := computeMinerQuorum(c.blocks, c.nodes, nil, 100, c.threshold, testFeeCeiling)
 			if q.Basis != c.wantBasis {
 				t.Fatalf("basis = %q, want %q (%+v)", q.Basis, c.wantBasis, q)
 			}
@@ -222,9 +227,9 @@ func TestComputeMinerQuorum_MinersAndNodeLabels(t *testing.T) {
 		node("https://edge.example.org/api/v1", 5),
 		node("https://lonely.example.net/api/v1", 1),
 	}
-	maps := []config.MinerNodeMapping{{Name: "antpool", URLContains: []string{"edge.example.org"}}}
+	maps := []config.MinerNodeMapping{{Name: "antpool", Hosts: []string{"edge.example.org"}}}
 
-	q, labels := computeMinerQuorum(blocks, nodes, maps, len(blocks), 51)
+	q, labels := computeMinerQuorum(blocks, nodes, maps, len(blocks), 51, testFeeCeiling)
 
 	if q.TipHeight != 1000 {
 		t.Errorf("tipHeight = %d, want 1000", q.TipHeight)
@@ -283,5 +288,52 @@ func TestMeetsThreshold(t *testing.T) {
 		if got := meetsThreshold(c.part, c.total, c.pct); got != c.want {
 			t.Errorf("meetsThreshold(%d, %d, %d) = %v, want %v", c.part, c.total, c.pct, got, c.want)
 		}
+	}
+}
+
+// testFeeCeiling is high enough that no test node above is excluded.
+const testFeeCeiling = 1_000_000
+
+// TestComputeMinerQuorum_FeeCeiling is the #457 review's fee inflation: one
+// look-alike node ("tn.taal-fast.com" links to TAAL through the first-'-'
+// rule) announces an absurd rate. A miner's rate is the max over its nodes,
+// so without a ceiling that node would set TAAL's rate and the recommended
+// one. Above the ceiling it is listed and linked, but not counted.
+func TestComputeMinerQuorum_FeeCeiling(t *testing.T) {
+	blocks := blocksFor(minerRun{minerTAAL, 60}, minerRun{"/GorillaPool.com/", 40})
+	nodes := []models.UpstreamNodePolicy{
+		node("https://tn.taal.com/api/v1", 100),
+		node("https://tn.taal-fast.com/api/v1", 9_000_000_000_000_000_000/1000),
+		node("https://tn.gorillapool.io/api/v1", 50),
+	}
+	q, labels := computeMinerQuorum(blocks, nodes, nil, 100, 51, 1000)
+	if q.Basis != models.MinerQuorumBasisBlocks || q.MiningFee == nil || q.MiningFee.Satoshis != 100 {
+		t.Fatalf("quorum = %+v %+v, want basis blocks at 100 sat/kB", q.Basis, q.MiningFee)
+	}
+	if q.NodesAboveCeiling != 1 || q.NodesTotal != 2 {
+		t.Errorf("nodesAboveCeiling = %d, nodesTotal = %d, want 1 and 2", q.NodesAboveCeiling, q.NodesTotal)
+	}
+	if q.FeeCeiling == nil || q.FeeCeiling.Satoshis != 1000 {
+		t.Errorf("feeCeiling = %+v, want 1000", q.FeeCeiling)
+	}
+	if labels["https://tn.taal-fast.com/api/v1"] != minerTAAL {
+		t.Errorf("the node above the ceiling is still linked and listed, got label %q", labels["https://tn.taal-fast.com/api/v1"])
+	}
+
+	// A Sybil set of nodes above the ceiling cannot move the node fallback.
+	sybils := make([]models.UpstreamNodePolicy, 0, 11)
+	sybils = append(sybils, node("https://a.example/api/v1", 10))
+	for i := range 10 {
+		sybils = append(sybils, node(fmt.Sprintf("https://s%d.example/api/v1", i), 5000))
+	}
+	q, _ = computeMinerQuorum(nil, sybils, nil, 100, 51, 1000)
+	if q.Basis != models.MinerQuorumBasisNodes || q.MiningFee == nil || q.MiningFee.Satoshis != 10 {
+		t.Errorf("node fallback = %+v %+v, want 10 sat/kB from the one node under the ceiling", q.Basis, q.MiningFee)
+	}
+
+	// Only nodes above the ceiling: nothing to recommend.
+	q, _ = computeMinerQuorum(nil, sybils[1:], nil, 100, 51, 1000)
+	if q.Basis != models.MinerQuorumBasisUnavailable || q.MiningFee != nil {
+		t.Errorf("all nodes above the ceiling: %+v %+v, want unavailable", q.Basis, q.MiningFee)
 	}
 }

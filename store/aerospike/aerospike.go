@@ -3327,6 +3327,13 @@ func (s *Store) UpsertDatahubEndpoint(ctx context.Context, ep store.DatahubEndpo
 		bins["max_scr_sz"] = int64(p.MaxScriptSizePolicy)     //nolint:gosec // bounded by EndpointPolicy.Validate
 		bins["max_sigops"] = int64(p.MaxTxSigopsCountsPolicy) //nolint:gosec // bounded by EndpointPolicy.Validate
 		bins["has_policy"] = 1
+		// store.DatahubEndpoint.PolicySeenAt: written only with the policy
+		// bins, so a policy-less write leaves it alone with them.
+		seen := ep.LastSeen
+		if seen.IsZero() {
+			seen = time.Now()
+		}
+		bins["pol_seen"] = seen.UnixMilli()
 	}
 
 	return s.client.Put(s.writePolicy(ctx), key, bins)
@@ -3382,6 +3389,9 @@ loop:
 					MaxTxSizePolicy:         uint64(getInt64(rec.Record, "max_tx_sz")),  //nolint:gosec // stored non-negative
 					MaxScriptSizePolicy:     uint64(getInt64(rec.Record, "max_scr_sz")), //nolint:gosec // stored non-negative
 					MaxTxSigopsCountsPolicy: uint64(getInt64(rec.Record, "max_sigops")), //nolint:gosec // stored non-negative
+				}
+				if ms := getInt64(rec.Record, "pol_seen"); ms > 0 {
+					ep.PolicySeenAt = time.UnixMilli(ms)
 				}
 			}
 			if ms := getInt64(rec.Record, "last_seen"); ms > 0 {

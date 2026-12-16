@@ -274,16 +274,19 @@ health:
 #   # most once per blocks_refresh_ms. A miner is linked to a node when its
 #   # coinbase tag (e.g. /TAAL/ -> "taal") equals the owner label of the node
 #   # URL host (teranode-eu-1.taal.com -> "taal"), or through an entry in
-#   # miners. Only miners entries are trusted: announcements are
-#   # unauthenticated. Intake enforcement is unchanged.
+#   # miners, matched on the URL host (the host or a subdomain of it).
+#   # Announcements are unauthenticated, so a node advertising more than
+#   # max_fee_per_kb is listed but left out of the quorum. Intake enforcement
+#   # is unchanged.
 #   # miner_quorum:
 #   #   disabled: false
 #   #   window_blocks: 100
 #   #   threshold_percent: 51
 #   #   blocks_refresh_ms: 60000
+#   #   max_fee_per_kb: 1000
 #   #   miners:
 #   #     - name: "/ExampleMiner/"
-#   #       url_contains: ["teranode.example.com"]
+#   #       hosts: ["teranode.example.com"]
 #   # disable_finality_check turns off the nLockTime/BIP113 intake gate
 #   # that rejects provably non-final txs with an actionable reason
 #   # (issue #245). The gate needs a chain source: the embedded

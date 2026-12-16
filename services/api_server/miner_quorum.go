@@ -114,23 +114,46 @@ type minerAggregate struct {
 	hasFee   bool
 }
 
+// urlHost returns the lowercase host of rawURL without a trailing dot, or ""
+// when it does not parse.
+func urlHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+}
+
+// hostMatches reports whether host is want or a subdomain of it. Matching on
+// the parsed host, never on a substring of the URL, is what keeps
+// "taal.com.example.net" and "example.net/taal.com" from passing as TAAL's.
+func hostMatches(host, want string) bool {
+	want = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(want)), ".")
+	if host == "" || want == "" {
+		return false
+	}
+	return host == want || strings.HasSuffix(host, "."+want)
+}
+
 // nodeLinksToMiner reports whether the upstream node at nodeURL belongs to
-// the miner with key. An explicit mapping wins. Else the key must equal the
-// owner label of the URL host (see hostOwnerKeys), and must be long enough
-// and not a generic software tag.
+// the miner with key. An explicit mapping wins: the URL host is one of the
+// mapping's hosts or a subdomain of one. Else the key must equal the owner
+// label of the URL host (see hostOwnerKeys), and must be long enough and not
+// a generic software tag.
 //
 // The automatic link is a heuristic on unauthenticated input: anyone can
-// register a domain that reads like a miner's name. Only an operator
-// mapping is trusted.
+// register a domain that reads like a miner's name. A mapping is trusted only
+// as far as the URL is: a node_status announcement can name any URL, so even
+// a mapped node's advertised policy is bounded by the fee ceiling (see
+// computeMinerQuorum).
 func nodeLinksToMiner(key, nodeURL string, mappings []config.MinerNodeMapping) bool {
-	lowerURL := strings.ToLower(nodeURL)
+	host := urlHost(nodeURL)
 	for _, m := range mappings {
 		if minerKey(m.Name) != key {
 			continue
 		}
-		for _, sub := range m.URLContains {
-			sub = strings.ToLower(strings.TrimSpace(sub))
-			if sub != "" && strings.Contains(lowerURL, sub) {
+		for _, h := range m.Hosts {
+			if hostMatches(host, h) {
 				return true
 			}
 		}
@@ -157,25 +180,36 @@ func nodeLinksToMiner(key, nodeURL string, mappings []config.MinerNodeMapping) b
 //
 // When those known miners cannot reach the threshold, or fewer than half
 // of windowBlocks were observed, the function falls back to the rate that
-// thresholdPercent of the upstream nodes accept, and sets Basis to say so. It also returns the miner tag linked to each node
-// URL, for the nodes array.
+// thresholdPercent of the upstream nodes accept, and sets Basis to say so.
+// It also returns the miner tag linked to each node URL, for the nodes array.
+//
+// Node policies are unauthenticated, so a node advertising more than
+// maxFeePerKB takes no part: it is still linked and listed, but its rate
+// counts neither toward its miner's rate nor toward the node fallback. Both
+// results are therefore at most maxFeePerKB, whatever is announced.
 //
 // nodes must hold only entries with a non-zero MiningFee.Bytes.
 func computeMinerQuorum(blocks []recentBlock, nodes []models.UpstreamNodePolicy,
-	mappings []config.MinerNodeMapping, windowBlocks, thresholdPercent int,
+	mappings []config.MinerNodeMapping, windowBlocks, thresholdPercent int, maxFeePerKB uint64,
 ) (models.MinerQuorum, map[string]string) {
 	q := models.MinerQuorum{
 		ThresholdPercent: thresholdPercent,
 		WindowBlocks:     windowBlocks,
 		BlocksObserved:   len(blocks),
-		NodesTotal:       len(nodes),
+		FeeCeiling:       &models.FeeAmount{Satoshis: maxFeePerKB, Bytes: miningFeeBytesBasis},
 		Miners:           []models.MinerShare{},
 	}
 
 	nodeFee := make(map[string]uint64, len(nodes))
 	for _, n := range nodes {
-		nodeFee[n.URL] = ceilFeePerKB(n.MiningFee.Satoshis, n.MiningFee.Bytes)
+		f := ceilFeePerKB(n.MiningFee.Satoshis, n.MiningFee.Bytes)
+		if f > maxFeePerKB {
+			q.NodesAboveCeiling++
+			continue
+		}
+		nodeFee[n.URL] = f
 	}
+	q.NodesTotal = len(nodeFee)
 
 	// Group the blocks by miner.
 	byKey := make(map[string]*minerAggregate)
@@ -217,12 +251,16 @@ func computeMinerQuorum(blocks []recentBlock, nodes []models.UpstreamNodePolicy,
 				continue
 			}
 			agg.nodes = append(agg.nodes, n.URL)
-			if f := nodeFee[n.URL]; !agg.hasFee || f > agg.feePerKB {
-				agg.feePerKB = f
-				agg.hasFee = true
-			}
 			if _, taken := nodeMiner[n.URL]; !taken {
 				nodeMiner[n.URL] = agg.display
+			}
+			f, counted := nodeFee[n.URL]
+			if !counted {
+				continue // above the ceiling: listed, not counted
+			}
+			if !agg.hasFee || f > agg.feePerKB {
+				agg.feePerKB = f
+				agg.hasFee = true
 			}
 		}
 		if agg.hasFee {

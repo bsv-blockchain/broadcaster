@@ -15,6 +15,7 @@ import (
 
 	"github.com/bsv-blockchain/broadcaster/config"
 	"github.com/bsv-blockchain/broadcaster/models"
+	"github.com/bsv-blockchain/broadcaster/store"
 )
 
 const (
@@ -35,6 +36,16 @@ const (
 	maxMinerTagLen = 64
 	// upstreamSnapshotTimeout bounds one snapshot build.
 	upstreamSnapshotTimeout = 30 * time.Second
+	// blockWindowMaxAgeRefreshes is how many blocks_refresh_ms a merged window
+	// stays usable without a successful read. Past it the window is dropped
+	// and the quorum falls back to the "nodes" basis, rather than report a
+	// "blocks" result from a miner mix that no upstream confirms any more.
+	blockWindowMaxAgeRefreshes = 5
+	// minBlockVotes is the fewest upstream nodes that must agree on a block
+	// before it enters the window, whatever the number of responders. With
+	// one responder its majority would be one, and that node — possibly a
+	// peer-discovered one — would set the whole window alone.
+	minBlockVotes = 2
 )
 
 // lastBlocksHTTPClient reads the upstream lastblocks endpoint. The per-call
@@ -49,18 +60,25 @@ var lastBlocksHTTPClient = &http.Client{
 
 // blockWindowCache holds the last merged block window. The api-server reads
 // lastblocks at most once per blocks_refresh_ms, whatever the /policy load,
-// and keeps the last good window when a read fails.
+// and keeps the last good window when a read fails, for at most
+// blockWindowMaxAgeRefreshes intervals. It has no lock: the snapshotter
+// goroutine (runUpstreamPolicySnapshotter) is its only user.
 type blockWindowCache struct {
-	mu        sync.Mutex
 	blocks    []recentBlock
+	fetchedAt time.Time // when blocks was last read successfully
 	attempted time.Time
 }
 
 func (s *Server) minerQuorumWindow() int {
-	if w := s.cfg.Validator.MinerQuorum.WindowBlocks; w > 0 {
+	w := s.cfg.Validator.MinerQuorum.WindowBlocks
+	switch {
+	case w <= 0:
+		return config.DefaultMinerQuorumWindowBlocks
+	case w > config.MaxMinerQuorumWindowBlocks:
+		return config.MaxMinerQuorumWindowBlocks // config validation rejects this; belt and braces
+	default:
 		return w
 	}
-	return config.DefaultMinerQuorumWindowBlocks
 }
 
 func (s *Server) minerQuorumThreshold() int {
@@ -73,6 +91,13 @@ func (s *Server) minerQuorumThreshold() int {
 	default:
 		return t
 	}
+}
+
+func (s *Server) minerQuorumMaxFeePerKB() uint64 {
+	if f := s.cfg.Validator.MinerQuorum.MaxFeePerKB; f > 0 {
+		return f
+	}
+	return config.DefaultMinerQuorumMaxFeePerKB
 }
 
 func (s *Server) minerQuorumBlocksRefresh() time.Duration {
@@ -116,7 +141,7 @@ func (s *Server) refreshUpstreamPolicy(ctx context.Context) {
 	blocks := s.recentBlockWindow(rctx)
 
 	quorum, nodeMiner := computeMinerQuorum(blocks, nodes, s.cfg.Validator.MinerQuorum.Miners,
-		s.minerQuorumWindow(), s.minerQuorumThreshold())
+		s.minerQuorumWindow(), s.minerQuorumThreshold(), s.minerQuorumMaxFeePerKB())
 	for i := range nodes {
 		nodes[i].Miner = nodeMiner[nodes[i].URL]
 	}
@@ -128,8 +153,14 @@ func (s *Server) refreshUpstreamPolicy(ctx context.Context) {
 	})
 }
 
-// upstreamNodePolicies lists every registered upstream Teranode with a
-// usable policy advertised within the observed-policy TTL, sorted by URL.
+// upstreamNodePolicies lists every registered upstream Teranode whose policy
+// was announced within the observed-policy TTL, sorted by URL.
+//
+// Freshness is the policy's own timestamp (PolicySeenAt), not LastSeen: the
+// configured-URL seed refreshes LastSeen on every process start without a
+// policy, which would otherwise make a policy announced a week ago look new.
+// A policy with no timestamp (written before it existed) counts as stale
+// until the node announces again.
 func (s *Server) upstreamNodePolicies(ctx context.Context) ([]models.UpstreamNodePolicy, error) {
 	eps, err := s.store.ListDatahubEndpoints(ctx, s.cfg.Network)
 	if err != nil {
@@ -137,24 +168,19 @@ func (s *Server) upstreamNodePolicies(ctx context.Context) ([]models.UpstreamNod
 	}
 	cutoff := time.Now().Add(-time.Duration(s.observedFeeTTLMs()) * time.Millisecond) //nolint:gosec // TTL in ms fits int64
 
-	seen := make(map[string]bool, len(eps))
-	nodes := make([]models.UpstreamNodePolicy, 0, len(eps))
-	for _, ep := range eps {
+	deduped := dedupEndpointsByURL(eps)
+	nodes := make([]models.UpstreamNodePolicy, 0, len(deduped))
+	for _, ep := range deduped {
 		if ep.Policy == nil || ep.Policy.MiningFeeBytes == 0 {
 			continue // no policy announced, or a byte basis no rate can use
 		}
-		if !ep.LastSeen.IsZero() && ep.LastSeen.Before(cutoff) {
-			continue // not re-heard within the TTL
+		if ep.PolicySeenAt.IsZero() || ep.PolicySeenAt.Before(cutoff) {
+			continue // policy not re-announced within the TTL
 		}
-		u := normalizeEndpointURL(ep.URL)
-		if seen[u] {
-			continue
-		}
-		seen[u] = true
 		nodes = append(nodes, models.UpstreamNodePolicy{
-			URL:                     u,
+			URL:                     ep.URL,
 			Source:                  ep.Source,
-			LastSeen:                ep.LastSeen.UTC(),
+			LastSeen:                ep.PolicySeenAt.UTC(),
 			MiningFee:               models.FeeAmount{Satoshis: ep.Policy.MiningFeeSatoshis, Bytes: ep.Policy.MiningFeeBytes},
 			MaxTxSizePolicy:         ep.Policy.MaxTxSizePolicy,
 			MaxScriptSizePolicy:     ep.Policy.MaxScriptSizePolicy,
@@ -165,20 +191,61 @@ func (s *Server) upstreamNodePolicies(ctx context.Context) ([]models.UpstreamNod
 	return nodes, nil
 }
 
+// dedupEndpointsByURL keys eps by normalized URL (see normalizeEndpointURL)
+// and keeps one row per URL: the one whose policy was announced most
+// recently, a row with a policy over one without. The store can hold the
+// same node under two spellings (a configured "https://x/" and a discovered
+// "https://x"), and keeping whichever it lists first could hide the fresh
+// policy behind a stale one. The URL of each returned row is normalized.
+func dedupEndpointsByURL(eps []store.DatahubEndpoint) []store.DatahubEndpoint {
+	byURL := make(map[string]int, len(eps))
+	out := make([]store.DatahubEndpoint, 0, len(eps))
+	for _, ep := range eps {
+		ep.URL = normalizeEndpointURL(ep.URL)
+		i, seen := byURL[ep.URL]
+		if !seen {
+			byURL[ep.URL] = len(out)
+			out = append(out, ep)
+			continue
+		}
+		cur := out[i]
+		if (cur.Policy == nil && ep.Policy != nil) ||
+			(ep.Policy != nil && ep.PolicySeenAt.After(cur.PolicySeenAt)) {
+			out[i] = ep
+		}
+	}
+	return out
+}
+
 // recentBlockWindow returns the cached block window, and reads a new one
 // from the upstream Teranodes when the last attempt is older than
 // blocks_refresh_ms. The gate is on the attempt, not the success, so an
-// unreachable fleet is asked once per interval and not on every tick.
+// unreachable fleet is asked once per interval and not on every tick. A
+// window that no read has confirmed for blockWindowMaxAgeRefreshes intervals
+// is dropped.
 func (s *Server) recentBlockWindow(ctx context.Context) []recentBlock {
 	c := &s.blockWindow
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	refresh := s.minerQuorumBlocksRefresh()
 
-	if !c.attempted.IsZero() && time.Since(c.attempted) < s.minerQuorumBlocksRefresh() {
-		return c.blocks
+	if c.attempted.IsZero() || time.Since(c.attempted) >= refresh {
+		c.attempted = time.Now()
+		if merged := s.readBlockWindow(ctx); len(merged) > 0 {
+			c.blocks = merged
+			c.fetchedAt = c.attempted
+		}
 	}
-	c.attempted = time.Now()
+	if len(c.blocks) > 0 && time.Since(c.fetchedAt) > blockWindowMaxAgeRefreshes*refresh {
+		s.logger.Warn("upstream block window is stale, dropping it",
+			zap.Time("fetched_at", c.fetchedAt), zap.Duration("max_age", blockWindowMaxAgeRefreshes*refresh))
+		c.blocks = nil
+	}
+	return c.blocks
+}
 
+// readBlockWindow asks up to lastBlocksSources healthy upstream endpoints for
+// their last blocks and merges the answers. It returns nil when too few
+// answered or agreed.
+func (s *Server) readBlockWindow(ctx context.Context) []recentBlock {
 	var endpoints []string
 	if s.teranode != nil {
 		endpoints = s.teranode.GetHealthyEndpoints()
@@ -216,13 +283,7 @@ func (s *Server) recentBlockWindow(ctx context.Context) []recentBlock {
 		}
 		start = end
 	}
-
-	merged := mergeBlockReports(reports, window)
-	if len(merged) == 0 {
-		return c.blocks // keep the last good window
-	}
-	c.blocks = merged
-	return c.blocks
+	return mergeBlockReports(reports, window)
 }
 
 // lastBlocksEntry is the part of a Teranode GET /lastblocks item that the
@@ -296,13 +357,16 @@ func clampMinerTag(tag string) string {
 func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
 // mergeBlockReports joins the windows that several upstream nodes reported.
-// For each height it keeps the block (hash and miner tag) that the most nodes
+// For each height it keeps the block (hash and miner) that the most nodes
 // reported (the lower hash, then the lower tag, on a tie, for a stable
-// result). A height is kept only when a majority of the nodes that answered
-// report that same hash and tag, so one node on a wrong chain, one that
-// invents heights above the tip, or one that relabels the miner of a block it
-// agrees on, cannot change the window. It returns the highest window heights,
-// highest first.
+// result). A height is kept only when a majority of the nodes that answered,
+// and at least minBlockVotes of them, report that same hash and miner, so one
+// node on a wrong chain, one that invents heights above the tip, or one that
+// relabels the miner of a block it agrees on, cannot change the window — nor
+// can a node that is the only one to answer. The miner is compared as its
+// minerKey, so Teranode versions that render the same coinbase tag
+// differently ("/TAAL/", "TAAL") still agree; the lowest raw tag is kept for
+// display. It returns the highest window heights, highest first.
 func mergeBlockReports(reports [][]recentBlock, window int) []recentBlock {
 	type vote struct {
 		block recentBlock
@@ -314,7 +378,7 @@ func mergeBlockReports(reports [][]recentBlock, window int) []recentBlock {
 			responders++
 		}
 	}
-	majority := responders/2 + 1
+	majority := max(responders/2+1, minBlockVotes)
 
 	byHeight := make(map[uint32]map[string]*vote)
 	for _, rep := range reports {
@@ -329,12 +393,15 @@ func mergeBlockReports(reports [][]recentBlock, window int) []recentBlock {
 				hv = make(map[string]*vote)
 				byHeight[b.Height] = hv
 			}
-			// The tag is part of the vote: it decides which miner the block
+			// The miner is part of the vote: it decides which miner the block
 			// counts for. clampMinerTag strips control characters, so the NUL
 			// separator cannot occur in either part.
-			key := b.Hash + "\x00" + b.Miner
+			key := b.Hash + "\x00" + minerKey(b.Miner)
 			if v, ok := hv[key]; ok {
 				v.count++
+				if b.Miner < v.block.Miner {
+					v.block.Miner = b.Miner
+				}
 			} else {
 				hv[key] = &vote{block: b, count: 1}
 			}

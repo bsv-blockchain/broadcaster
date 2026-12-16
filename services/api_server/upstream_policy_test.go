@@ -47,15 +47,20 @@ func TestMergeBlockReports(t *testing.T) {
 	}
 
 	// The window keeps the highest heights only.
-	got = mergeBlockReports([][]recentBlock{a}, 2)
+	got = mergeBlockReports([][]recentBlock{a, a}, 2)
 	if len(got) != 2 || got[0].Height != 3 || got[1].Height != 2 {
 		t.Errorf("windowed merge = %v, want heights 3,2", got)
 	}
 
-	// One responder is its own majority; failed (nil) reports do not vote.
+	// One responder is not enough, whatever it reports: it would be its own
+	// majority and set the whole window. Failed (nil) reports do not vote.
 	got = mergeBlockReports([][]recentBlock{nil, a, nil}, 100)
+	if len(got) != 0 {
+		t.Errorf("single-responder merge = %v, want none", got)
+	}
+	got = mergeBlockReports([][]recentBlock{nil, a, a}, 100)
 	if len(got) != 3 {
-		t.Errorf("single-responder merge = %v, want 3 blocks", got)
+		t.Errorf("two-responder merge = %v, want 3 blocks", got)
 	}
 
 	if got := mergeBlockReports(nil, 100); len(got) != 0 {
@@ -80,6 +85,20 @@ func TestMergeBlockReportsMinerTagNeedsMajority(t *testing.T) {
 	// either block, so the height is dropped rather than guessed.
 	if got := mergeBlockReports([][]recentBlock{liar, honest}, 100); len(got) != 0 {
 		t.Errorf("split-tag merge = %v, want none", got)
+	}
+}
+
+// TestMergeBlockReportsTagRenderingsAgree: Teranode versions that render the
+// same coinbase tag differently ("/TAAL/", "TAAL", "/taal/") still agree on
+// the block, so a mixed fleet keeps its window. The lowest raw tag is kept.
+func TestMergeBlockReportsTagRenderingsAgree(t *testing.T) {
+	one := []recentBlock{{Height: 2, Hash: "b", Miner: minerTAAL}, {Height: 1, Hash: "a", Miner: minerTAAL}}
+	two := []recentBlock{{Height: 2, Hash: "b", Miner: "TAAL"}, {Height: 1, Hash: "a", Miner: "taal"}}
+
+	got := mergeBlockReports([][]recentBlock{one, two}, 100)
+	want := []recentBlock{{Height: 2, Hash: "b", Miner: minerTAAL}, {Height: 1, Hash: "a", Miner: minerTAAL}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("merge = %v, want %v", got, want)
 	}
 }
 
@@ -119,28 +138,43 @@ func TestRefreshUpstreamPolicy_EndToEnd(t *testing.T) {
 		}
 		entries = append(entries, lastBlocksEntry{Height: uint32(900000 - i), Hash: fmt.Sprintf("%064d", i), Miner: miner})
 	}
-	up := lastBlocksServer(t, entries, &calls)
-	dh := up.URL + "/api/v1"
+	// Two upstreams: one alone cannot set the window (minBlockVotes).
+	dh := lastBlocksServer(t, entries, &calls).URL + "/api/v1"
+	dh2 := lastBlocksServer(t, entries, &calls).URL + "/api/v1"
 
 	now := time.Now()
 	ms := &mockStore{datahubEndpoints: []store.DatahubEndpoint{
 		{
-			URL: "https://tn.taal.com/api/v1/", Source: "discovered", LastSeen: now,
+			URL: "https://tn.taal.com/api/v1/", Source: "discovered", LastSeen: now, PolicySeenAt: now,
 			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 100, MiningFeeBytes: 1000, MaxTxSizePolicy: 10},
 		},
 		{
-			URL: "https://tn.gorillapool.io/api/v1", Source: "discovered", LastSeen: now,
+			URL: "https://tn.gorillapool.io/api/v1", Source: "discovered", LastSeen: now, PolicySeenAt: now,
 			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 1, MiningFeeBytes: 100},
 		}, // 10 sat/kB
 		{
 			URL: "https://stale.example/api/v1", Source: "discovered", LastSeen: now.Add(-24 * time.Hour),
-			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 1, MiningFeeBytes: 1000},
+			PolicySeenAt: now.Add(-24 * time.Hour),
+			Policy:       &store.EndpointPolicy{MiningFeeSatoshis: 1, MiningFeeBytes: 1000},
+		},
+		{
+			// The restart case: the configured-URL seed refreshed LastSeen, but
+			// the policy was last announced a day ago. Not listed.
+			URL: "https://restarted.example/api/v1", Source: "configured", LastSeen: now,
+			PolicySeenAt: now.Add(-24 * time.Hour),
+			Policy:       &store.EndpointPolicy{MiningFeeSatoshis: 7, MiningFeeBytes: 1000},
+		},
+		{
+			// A policy with no timestamp predates PolicySeenAt: stale until the
+			// node announces again.
+			URL: "https://legacy.example/api/v1", Source: "discovered", LastSeen: now,
+			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 7, MiningFeeBytes: 1000},
 		},
 		{URL: dh, Source: "configured"}, // no policy: listed by /health, not here
 	}}
 
 	srv, router := setupPolicyServer(ms, config.ValidatorConfig{}, validator.NewValidator(nil))
-	srv.teranode = teranode.NewClient([]string{dh}, "", teranode.HealthConfig{})
+	srv.teranode = teranode.NewClient([]string{dh, dh2}, "", teranode.HealthConfig{})
 
 	// No snapshot yet: the ARC document has no upstream section.
 	if resp := getPolicy(t, router, "/policy"); resp.Upstream != nil {
@@ -178,15 +212,15 @@ func TestRefreshUpstreamPolicy_EndToEnd(t *testing.T) {
 
 	// A second refresh inside blocks_refresh_ms reuses the cached window.
 	srv.refreshUpstreamPolicy(t.Context())
-	if n := calls.Load(); n != 1 {
-		t.Errorf("lastblocks calls = %d, want 1 (cached)", n)
+	if n := calls.Load(); n != 2 {
+		t.Errorf("lastblocks calls = %d, want 2 (one per upstream, then cached)", n)
 	}
 }
 
 func TestRefreshUpstreamPolicy_KeepsSnapshotOnStoreError(t *testing.T) {
 	ms := &mockStore{datahubEndpoints: []store.DatahubEndpoint{
 		{
-			URL: "https://tn.taal.com/api/v1", LastSeen: time.Now(),
+			URL: "https://tn.taal.com/api/v1", LastSeen: time.Now(), PolicySeenAt: time.Now(),
 			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 50, MiningFeeBytes: 1000},
 		},
 	}}
@@ -210,9 +244,10 @@ func TestRefreshUpstreamPolicy_KeepsSnapshotOnStoreError(t *testing.T) {
 	}
 }
 
-func TestRecentBlockWindow_KeepsLastGoodWindow(t *testing.T) {
-	var calls atomic.Int32
-	fail := atomic.Bool{}
+// blockWindowServer serves one block from /lastblocks, or 503 while fail is
+// set, and counts calls.
+func blockWindowServer(t *testing.T, fail *atomic.Bool, calls *atomic.Int32) string {
+	t.Helper()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		if fail.Load() {
@@ -222,25 +257,55 @@ func TestRecentBlockWindow_KeepsLastGoodWindow(t *testing.T) {
 		writeJSON(t, w, []lastBlocksEntry{{Height: 5, Hash: "h5", Miner: minerTAAL}})
 	}))
 	t.Cleanup(up.Close)
+	return up.URL
+}
 
+func TestRecentBlockWindow_KeepsLastGoodWindow(t *testing.T) {
+	var calls atomic.Int32
+	var fail atomic.Bool
+	urls := []string{blockWindowServer(t, &fail, &calls), blockWindowServer(t, &fail, &calls)}
 	srv := &Server{
 		cfg: &config.Config{Validator: config.ValidatorConfig{
-			MinerQuorum: config.MinerQuorumConfig{BlocksRefreshMs: 1},
+			MinerQuorum: config.MinerQuorumConfig{BlocksRefreshMs: 20},
 		}},
 		logger:   zap.NewNop(),
-		teranode: teranode.NewClient([]string{up.URL}, "", teranode.HealthConfig{}),
+		teranode: teranode.NewClient(urls, "", teranode.HealthConfig{}),
 	}
 
 	if got := srv.recentBlockWindow(t.Context()); len(got) != 1 {
 		t.Fatalf("first window = %v, want 1 block", got)
 	}
 	fail.Store(true)
-	time.Sleep(5 * time.Millisecond)
+	time.Sleep(25 * time.Millisecond) // past one refresh, well inside the max age
 	if got := srv.recentBlockWindow(t.Context()); len(got) != 1 || got[0].Hash != "h5" {
 		t.Errorf("window after failure = %v, want the last good one", got)
 	}
-	if calls.Load() != 2 {
-		t.Errorf("calls = %d, want 2", calls.Load())
+	if calls.Load() != 4 {
+		t.Errorf("calls = %d, want 4 (two upstreams, two reads)", calls.Load())
+	}
+}
+
+// TestRecentBlockWindow_DropsStaleWindow: a window no read has confirmed for
+// blockWindowMaxAgeRefreshes intervals is dropped, so the quorum falls back
+// to the "nodes" basis instead of reporting "blocks" from an old miner mix.
+func TestRecentBlockWindow_DropsStaleWindow(t *testing.T) {
+	var calls atomic.Int32
+	var fail atomic.Bool
+	urls := []string{blockWindowServer(t, &fail, &calls), blockWindowServer(t, &fail, &calls)}
+	srv := &Server{
+		cfg: &config.Config{Validator: config.ValidatorConfig{
+			MinerQuorum: config.MinerQuorumConfig{BlocksRefreshMs: 10},
+		}},
+		logger:   zap.NewNop(),
+		teranode: teranode.NewClient(urls, "", teranode.HealthConfig{}),
+	}
+	if got := srv.recentBlockWindow(t.Context()); len(got) != 1 {
+		t.Fatalf("first window = %v, want 1 block", got)
+	}
+	fail.Store(true)
+	time.Sleep(blockWindowMaxAgeRefreshes*10*time.Millisecond + 20*time.Millisecond)
+	if got := srv.recentBlockWindow(t.Context()); len(got) != 0 {
+		t.Errorf("window after %d failed refresh intervals = %v, want it dropped", blockWindowMaxAgeRefreshes, got)
 	}
 }
 
@@ -334,14 +399,41 @@ func TestRecentBlockWindow_SkipsDeadEndpoints(t *testing.T) {
 	t.Cleanup(live.Close)
 
 	// Three dead endpoints first: the old code asked only these and gave up.
-	urls := []string{dead.URL + "/a", dead.URL + "/b", dead.URL + "/c", live.URL}
+	// Two live ones after them: one alone cannot set the window.
+	urls := []string{dead.URL + "/a", dead.URL + "/b", dead.URL + "/c", live.URL + "/x", live.URL + "/y"}
 	srv := &Server{
 		cfg:      &config.Config{},
 		logger:   zap.NewNop(),
 		teranode: teranode.NewClient(urls, "", teranode.HealthConfig{}),
 	}
 	got := srv.recentBlockWindow(t.Context())
-	if len(got) != 1 || got[0].Hash != "h7" || calls.Load() != 1 {
+	if len(got) != 1 || got[0].Hash != "h7" || calls.Load() != 2 {
 		t.Errorf("window = %v (live calls %d), want the live endpoint's block", got, calls.Load())
+	}
+}
+
+// TestDedupEndpointsByURL: the same node under two spellings keeps the row
+// whose policy was announced most recently, not whichever the store lists
+// first, and a row with a policy beats one without.
+func TestDedupEndpointsByURL(t *testing.T) {
+	now := time.Now()
+	stale := &store.EndpointPolicy{MiningFeeSatoshis: 500, MiningFeeBytes: 1000}
+	fresh := &store.EndpointPolicy{MiningFeeSatoshis: 50, MiningFeeBytes: 1000}
+	got := dedupEndpointsByURL([]store.DatahubEndpoint{
+		{URL: "https://x/api/v1/", Source: "configured", LastSeen: now, PolicySeenAt: now.Add(-time.Hour), Policy: stale},
+		{URL: "https://x/api/v1", Source: "discovered", LastSeen: now, PolicySeenAt: now, Policy: fresh},
+		{URL: "https://y/api/v1", Source: "configured", LastSeen: now},
+		{URL: " https://y/api/v1/", Source: "discovered", LastSeen: now, PolicySeenAt: now, Policy: fresh},
+	})
+	if len(got) != 2 {
+		t.Fatalf("dedup = %+v, want 2 rows", got)
+	}
+	for _, ep := range got {
+		if ep.Policy != fresh {
+			t.Errorf("%s kept policy %+v, want the freshest", ep.URL, ep.Policy)
+		}
+		if strings.HasSuffix(ep.URL, "/") || strings.HasPrefix(ep.URL, " ") {
+			t.Errorf("URL %q not normalized", ep.URL)
+		}
 	}
 }
