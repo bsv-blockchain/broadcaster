@@ -211,7 +211,7 @@ sv_nodes:
     peers: 8              # outbound SV connections per propagation pod; 0 = no relay
     queue_size: 1000      # accepted-tx batches buffered; full queue drops
     cache_ttl_seconds: 120
-    cache_max_bytes: 67108864   # resident in the propagation pod; mind its memory limit
+    cache_max_bytes: 67108864   # caps the queue and the cache each (~2x resident); mind the pod memory limit
 
 health:
   port: 8081
