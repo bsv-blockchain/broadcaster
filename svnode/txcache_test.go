@@ -30,3 +30,21 @@ func TestTxCache_TTLAndBytes(t *testing.T) {
 		t.Fatal("hash 3 should have expired")
 	}
 }
+
+func TestTxCache_RejectsOversizedEntry(t *testing.T) {
+	c := newTxCache(time.Minute, 250)
+	tx := wire.NewMsgTx(1)
+
+	if ok := c.Put(hashN(1), tx, 200); !ok {
+		t.Fatal("hash 1 fits the budget and should have been cached")
+	}
+	if ok := c.Put(hashN(2), tx, 300); ok {
+		t.Fatal("hash 2 is bigger than the whole cache budget and should have been rejected")
+	}
+	if _, ok := c.Get(hashN(1)); !ok {
+		t.Fatal("hash 1 should survive a rejected oversized Put")
+	}
+	if _, ok := c.Get(hashN(2)); ok {
+		t.Fatal("rejected hash 2 should not have been cached")
+	}
+}

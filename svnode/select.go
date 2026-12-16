@@ -11,8 +11,14 @@ import (
 
 // pickCandidates chooses up to want peers to connect to: reachable rows not
 // in skip, lowest handshake latency first with ±50% jitter so pods don't all
-// pick the same peers, one per network group before doubling up. With no
-// reachable rows it falls back to the configured static peers.
+// pick the same peers. Peers are chosen one per network group in three
+// passes of increasing permissiveness: first avoiding any group that is
+// already picked or already connected/pending (skip), then avoiding only
+// groups already picked (a group skip merely connects to is fair game once
+// every fresh group is exhausted), and finally, once every group has one
+// pick, doubling up within an already-picked group to fill the remaining
+// slots. With no reachable, non-skipped candidate it falls back to the
+// configured static peers.
 func pickCandidates(rows []store.SVPeer, static []string, skip map[string]bool, want int, rnd *rand.Rand) []string {
 	if want <= 0 {
 		return nil
@@ -36,24 +42,35 @@ func pickCandidates(rows []store.SVPeer, static []string, skip map[string]bool, 
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].score < cands[j].score })
 
-	used := map[string]bool{}
+	skipGroups := map[string]bool{}
 	for a := range skip {
-		used[netGroup(a)] = true
+		skipGroups[netGroup(a)] = true
 	}
-	var picked []string
+	pickedGroups := map[string]bool{}
 	taken := map[string]bool{}
-	for pass := 0; pass < 2 && len(picked) < want; pass++ {
+	var picked []string
+	for pass := 0; pass < 3 && len(picked) < want; pass++ {
 		for _, c := range cands {
 			if len(picked) == want {
 				break
 			}
-			g := netGroup(c.addr)
-			if taken[c.addr] || (pass == 0 && used[g]) {
+			if taken[c.addr] {
 				continue
+			}
+			g := netGroup(c.addr)
+			switch pass {
+			case 0:
+				if skipGroups[g] || pickedGroups[g] {
+					continue
+				}
+			case 1:
+				if pickedGroups[g] {
+					continue
+				}
 			}
 			picked = append(picked, c.addr)
 			taken[c.addr] = true
-			used[g] = true
+			pickedGroups[g] = true
 		}
 	}
 	return picked

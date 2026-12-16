@@ -20,9 +20,22 @@ type relayTx struct {
 	feePerKB int64
 }
 
+// maxMoneySats is BSV's total supply (21,000,000 BSV) in satoshis. A claimed
+// input or output amount above it, or a fee derived from one, cannot be
+// real: the source output lied (or we mis-tracked it), so the fee is treated
+// as unknown rather than trusted.
+const maxMoneySats = 21_000_000 * 1e8
+
 // toRelayTx converts submitted bytes (standard or Extended Format) to the
-// standard serialization SV nodes expect. Teranode accepts EF; SV nodes do
-// not.
+// standard, canonical serialization SV nodes expect: the same bytes
+// tx.Bytes() always produces for a given transaction.Transaction, so the
+// resulting hash matches go-sdk's TxID() and is identical to the hash intake
+// already computed for this tx. Teranode accepts EF; SV nodes do not.
+//
+// A transaction whose unlocking (signature) script exceeds go-wire's
+// per-script read limit fails the Deserialize below and is reported to the
+// caller as an error; the relay path counts that outcome under the
+// convert_error metric rather than announcing a tx it cannot re-decode.
 func toRelayTx(raw []byte) (relayTx, error) {
 	tx, err := sdktx.NewTransactionFromBytes(raw)
 	if err != nil {
@@ -36,7 +49,14 @@ func toRelayTx(raw []byte) (relayTx, error) {
 	rt := relayTx{hash: msg.TxHash(), msg: msg, size: len(std), feePerKB: -1}
 	if in, err := tx.TotalInputSatoshis(); err == nil {
 		if out := tx.TotalOutputSatoshis(); in >= out && len(std) > 0 {
-			rt.feePerKB = int64((in - out) * 1000 / uint64(len(std))) //nolint:gosec // fee is bounded by the money supply
+			// A fee this big cannot be real (it exceeds the entire money
+			// supply), so a claimed input amount that produces one is
+			// untrustworthy and left unknown rather than announced. Bounding
+			// fee here also rules out fee*1000 overflowing uint64 (and the
+			// int64 conversion going negative) below.
+			if fee := in - out; fee <= maxMoneySats {
+				rt.feePerKB = int64(fee * 1000 / uint64(len(std))) //nolint:gosec // fee is bounded by maxMoneySats, checked above
+			}
 		}
 	}
 	return rt, nil

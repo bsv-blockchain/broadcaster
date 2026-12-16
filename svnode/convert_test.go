@@ -59,3 +59,28 @@ func TestToRelayTx_Garbage(t *testing.T) {
 		t.Fatal("expected parse error")
 	}
 }
+
+// TestToRelayTx_ImplausibleInputIsUnknownFee: a source output claiming
+// 2^62 satoshis (far past the entire money supply) must not be trusted into
+// a huge feePerKB, and must not overflow the int64 conversion either.
+func TestToRelayTx_ImplausibleInputIsUnknownFee(t *testing.T) {
+	tx := sdktx.NewTransaction()
+	src, _ := chainhash.NewHashFromHex("aa" + "00000000000000000000000000000000000000000000000000000000000000"[:62])
+	opTrue := script.Script([]byte{0x51})
+	in := &sdktx.TransactionInput{SourceTXID: src, SourceTxOutIndex: 0, SequenceNumber: sdktx.DefaultSequenceNumber, UnlockingScript: &script.Script{}}
+	in.SetSourceTxOutput(&sdktx.TransactionOutput{Satoshis: 1 << 62, LockingScript: &opTrue})
+	tx.AddInput(in)
+	tx.AddOutput(&sdktx.TransactionOutput{Satoshis: 900, LockingScript: &opTrue})
+
+	ef, err := tx.EF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := toRelayTx(ef)
+	if err != nil {
+		t.Fatalf("toRelayTx: %v", err)
+	}
+	if rt.feePerKB != -1 {
+		t.Errorf("feePerKB = %d, want -1 (unknown) for a claimed 2^62 input amount", rt.feePerKB)
+	}
+}

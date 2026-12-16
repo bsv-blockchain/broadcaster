@@ -35,3 +35,31 @@ func TestPickCandidates_SkipsAndFallsBackToStatic(t *testing.T) {
 		t.Fatalf("got %v, want static fallback", got)
 	}
 }
+
+// TestPickCandidates_PrefersUnpickedGroupBeforeDoublingUp: A and B are in
+// 8.8.x, C is in 9.9.x; skip holds D (8.8.x) and E (9.9.x), already
+// connected or pending — so pass 0 (which also avoids skip's groups) can
+// pick nothing. want=2 must still come back with one peer from each of the
+// two candidate groups (so C) rather than doubling up on 8.8.x once skip's
+// group restriction is dropped in pass 1.
+func TestPickCandidates_PrefersUnpickedGroupBeforeDoublingUp(t *testing.T) {
+	rows := []store.SVPeer{
+		{Addr: "8.8.1.1:8333", State: store.SVPeerStateReachable, HandshakeLatencyMs: 10},
+		{Addr: "8.8.2.2:8333", State: store.SVPeerStateReachable, HandshakeLatencyMs: 11},
+		{Addr: "9.9.1.1:8333", State: store.SVPeerStateReachable, HandshakeLatencyMs: 500},
+	}
+	skip := map[string]bool{"8.8.9.9:8333": true, "9.9.9.9:8333": true}
+	got := pickCandidates(rows, nil, skip, 2, rand.New(rand.NewPCG(1, 2))) //nolint:gosec // deterministic test seed
+	if len(got) != 2 {
+		t.Fatalf("got %v, want 2 picks", got)
+	}
+	found := false
+	for _, a := range got {
+		if a == "9.9.1.1:8333" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("got %v, want the 9.9.x candidate instead of doubling up on 8.8.x", got)
+	}
+}
