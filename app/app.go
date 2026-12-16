@@ -44,6 +44,7 @@ import (
 	"github.com/bsv-blockchain/broadcaster/store"
 	storefactory "github.com/bsv-blockchain/broadcaster/store/factory"
 	"github.com/bsv-blockchain/broadcaster/store/mongodb"
+	"github.com/bsv-blockchain/broadcaster/svnode"
 	"github.com/bsv-blockchain/broadcaster/teranode"
 	"github.com/bsv-blockchain/broadcaster/validator"
 )
@@ -748,7 +749,14 @@ func BuildServices(d *Deps) []services.Service {
 		}
 	}
 	if shouldRun("propagation") {
-		svcs = append(svcs, propagation.New(cfg, d.Logger, d.Producer, d.Publisher, d.Store, d.Leaser, d.TeranodeClient, d.MerkleClient))
+		prop := propagation.New(cfg, d.Logger, d.Producer, d.Publisher, d.Store, d.Leaser, d.TeranodeClient, d.MerkleClient)
+		// SV relay rides alongside propagation: it announces what Teranode
+		// accepted.
+		if pool := buildSVRelay(d); pool != nil {
+			prop.SetRelayer(pool)
+			svcs = append(svcs, pool)
+		}
+		svcs = append(svcs, prop)
 	}
 	if shouldRun("api-server") || shouldRun("webhook") {
 		svcs = append(svcs, webhook.New(cfg.Webhook, cfg.Callback, d.Logger, d.Publisher, d.Store, d.Leaser))
@@ -763,9 +771,44 @@ func BuildServices(d *Deps) []services.Service {
 	// branch, so single-process development is unchanged.
 	if shouldRun("p2p-client") {
 		svcs = append(svcs, p2p_client.New(cfg, d.Logger, d.Producer, d.Store))
+		// The SV tracker is independent of p2p.datahub_discovery: it crawls
+		// the legacy network, not libp2p.
+		if tr := buildSVTracker(d); tr != nil {
+			svcs = append(svcs, tr)
+		}
 	}
 
 	return svcs
+}
+
+// buildSVRelay returns the SV relay pool, or nil when sv_nodes is disabled,
+// relay.peers is 0 or construction fails. Relay is best-effort, so a
+// construction failure only logs and propagation runs without it.
+func buildSVRelay(d *Deps) *svnode.RelayPool {
+	cfg := d.Cfg
+	if !cfg.SVNodes.Enabled || cfg.SVNodes.Relay.Peers <= 0 {
+		return nil
+	}
+	pool, err := svnode.NewRelayPool(cfg, d.Logger, d.Store)
+	if err != nil {
+		d.Logger.Warn("sv relay disabled", zap.Error(err))
+		return nil
+	}
+	return pool
+}
+
+// buildSVTracker returns the SV node tracker, or nil when sv_nodes is
+// disabled or construction fails (logged; p2p-client runs without it).
+func buildSVTracker(d *Deps) *svnode.Tracker {
+	if !d.Cfg.SVNodes.Enabled {
+		return nil
+	}
+	tr, err := svnode.NewTracker(d.Cfg, d.Logger, d.Store)
+	if err != nil {
+		d.Logger.Warn("sv tracker disabled", zap.Error(err))
+		return nil
+	}
+	return tr
 }
 
 // chaintracksHeaderReader adapts go-chaintracks's Chaintracks interface to
