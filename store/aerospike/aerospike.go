@@ -47,6 +47,7 @@ const (
 	setLeases           = "arcade_leases"
 	setDatahubEndpoints = "arcade_datahub_endpoints"
 	setPeerPolicies     = "arcade_peer_policies"
+	setSVPeers          = "arcade_sv_peers"
 )
 
 // BUMP chunking — large compound BUMPs (scaling networks with millions of
