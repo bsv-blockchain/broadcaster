@@ -21,7 +21,10 @@ import (
 	"github.com/bsv-blockchain/broadcaster/version"
 )
 
-const userAgentName = "bsv-broadcaster"
+// userAgentName carries the leading slash itself: go-wire's AddUserAgent
+// formats "name:version/" without one, so this is how a BIP14 "/name:version/"
+// agent comes out (Teranode's peer server does the same).
+const userAgentName = "/bsv-broadcaster"
 
 // legacySettings returns every Legacy.* setting the teranode legacy peer
 // package reads, at Teranode's defaults. AllowBlockPriority is off: we never
