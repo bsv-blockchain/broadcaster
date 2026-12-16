@@ -840,6 +840,20 @@ type Store interface {
 	// minimum mining fee. Entries with an empty Network (legacy rows) are excluded.
 	ListPeerPolicies(ctx context.Context, network string) ([]PeerPolicy, error)
 
+	// UpsertSVPeer writes one tracked SV node, keyed by Addr, as a full
+	// replace. Written by the svnode crawler in p2p-client. Rows that fail
+	// SVPeer.Validate are refused with ErrInvalidSVPeer.
+	UpsertSVPeer(ctx context.Context, p SVPeer) error
+
+	// ListSVPeers returns every tracked SV node on the given network. Read by
+	// the crawler at startup, by each propagation pod's relay pool to choose
+	// peers, and by api-server /health for counts by state.
+	ListSVPeers(ctx context.Context, network string) ([]SVPeer, error)
+
+	// DeleteSVPeers removes the named rows; unknown addrs are ignored. Used by
+	// the crawler to prune long-unreachable peers.
+	DeleteSVPeers(ctx context.Context, addrs []string) error
+
 	// Close closes the database connection
 	Close() error
 }
