@@ -194,3 +194,10 @@ func TestRawTx_Conformance(t *testing.T) {
 		return newTestStore(t)
 	})
 }
+
+func TestSVPeers_Conformance(t *testing.T) {
+	storetest.RunSVPeerSuite(t, func(t *testing.T) storetest.SVPeerBackend {
+		t.Helper()
+		return newTestStore(t)
+	})
+}
