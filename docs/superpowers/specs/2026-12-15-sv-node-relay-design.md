@@ -136,7 +136,7 @@ some probing; no leader election.
 - **Fee filter:** honour each peer's `feefilter`; txs below it are not
   announced to that peer.
 - **Serve:** answer `getdata` from the TTL cache (`relay.cache_ttl` 2 m,
-  `relay.cache_max_bytes` 256 MiB, oldest evicted first). Never serve a tx we
+  `relay.cache_max_bytes` 64 MiB, oldest evicted first). Never serve a tx we
   did not announce.
 - **Feedback:** `reject` → debug log (txid, peer, reason) +
   `sv_relay_rejects_total{reason}`; also feeds rotation. Each served `tx` →
@@ -165,7 +165,7 @@ sv_nodes:
     peers: 8
     queue_size: 1000           # batches awaiting relay
     cache_ttl_seconds: 120
-    cache_max_bytes: 268435456
+    cache_max_bytes: 67108864   # resident in the propagation pod
 ```
 
 Overridable through env, e.g. `BSV_BROADCASTER_SV_NODES_ENABLED=false`
@@ -203,6 +203,8 @@ Readiness never depends on SV state.
 | Relay queue full | Drop; `sv_relay_txs_total{outcome="dropped_queue"}` |
 | EF → standard conversion fails | Skip that tx; `sv_relay_txs_total{outcome="convert_error"}`; Teranode status unaffected |
 | `p2p-client` not deployed | `sv_peers` empty → pool connects to `static_peers` directly, warns once |
+| Unsolicited block data from a peer | Disconnect that peer. The legacy peer decodes a block in memory before any hook runs, so the first one costs memory; the pod's limit should leave headroom. |
+| Network with no SV seeds and no static peers | Tracker and relay pool each log once at info and idle; no recurring warnings. |
 | Egress blocked (8333 / 18333) | Peers go `unreachable`; visible in `/health`. Deployment adds the egress rule in flux. |
 
 ## Testing

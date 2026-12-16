@@ -1132,7 +1132,7 @@ func TestLoad_SVNodesDefaults(t *testing.T) {
 		sv.Crawler.PruneAfterHours != 168 || sv.Crawler.MaxTracked != 5000 {
 		t.Errorf("crawler defaults = %+v", sv.Crawler)
 	}
-	if sv.Relay.Peers != 8 || sv.Relay.QueueSize != 1000 || sv.Relay.CacheTTLSeconds != 120 || sv.Relay.CacheMaxBytes != 256<<20 {
+	if sv.Relay.Peers != 8 || sv.Relay.QueueSize != 1000 || sv.Relay.CacheTTLSeconds != 120 || sv.Relay.CacheMaxBytes != 64<<20 {
 		t.Errorf("relay defaults = %+v", sv.Relay)
 	}
 }
@@ -1141,7 +1141,7 @@ func validSVNodes() SVNodesConfig {
 	return SVNodesConfig{
 		Enabled: true,
 		Crawler: SVCrawlerConfig{Workers: 16, ReprobeIntervalSeconds: 1800, MaxBackoffSeconds: 86400, PruneAfterHours: 168, MaxTracked: 5000},
-		Relay:   SVRelayConfig{Peers: 8, QueueSize: 1000, CacheTTLSeconds: 120, CacheMaxBytes: 256 << 20},
+		Relay:   SVRelayConfig{Peers: 8, QueueSize: 1000, CacheTTLSeconds: 120, CacheMaxBytes: 64 << 20},
 	}
 }
 
@@ -1236,6 +1236,10 @@ In `setDefaults()`, after the `p2p.*` defaults:
 
 ```go
 	viper.SetDefault("sv_nodes.enabled", true)
+	// Slice keys need a default too, or AutomaticEnv never binds
+	// BSV_BROADCASTER_SV_NODES_STATIC_PEERS / _DNS_SEEDS.
+	viper.SetDefault("sv_nodes.static_peers", []string{})
+	viper.SetDefault("sv_nodes.dns_seeds", []string{})
 	viper.SetDefault("sv_nodes.allow_private", false)
 	viper.SetDefault("sv_nodes.crawler.workers", 16)
 	viper.SetDefault("sv_nodes.crawler.reprobe_interval_seconds", 1800)
@@ -1245,7 +1249,9 @@ In `setDefaults()`, after the `p2p.*` defaults:
 	viper.SetDefault("sv_nodes.relay.peers", 8)
 	viper.SetDefault("sv_nodes.relay.queue_size", 1000)
 	viper.SetDefault("sv_nodes.relay.cache_ttl_seconds", 120)
-	viper.SetDefault("sv_nodes.relay.cache_max_bytes", 256<<20)
+	// 64 MiB covers the 2-minute window at well over 1000 tx/s of typical
+	// sizes; it is resident in the propagation pod, which runs tight on memory.
+	viper.SetDefault("sv_nodes.relay.cache_max_bytes", 64<<20)
 ```
 
 Add the validator (near `validateUsage`):
@@ -1469,6 +1475,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/services/legacy/peer"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -1479,11 +1486,14 @@ import (
 
 const userAgentName = "bsv-broadcaster"
 
-// legacySettings returns the Teranode settings the legacy peer package reads
-// (PeerIdleTimeout, PeerProcessingTimeout, PrintInvMessages,
-// AllowBlockPriority and the block-download percentages), at Teranode's
-// defaults. AllowBlockPriority is off: we never download blocks, so the
-// multistream association is pure overhead.
+// legacySettings returns every Legacy.* setting the teranode legacy peer
+// package reads, at Teranode's defaults. AllowBlockPriority is off: we never
+// download blocks, so the multistream association is pure overhead.
+//
+// When bumping teranode, re-check the list with
+// `grep -rho 'Legacy\.[A-Za-z]*' $(go list -m -f '{{.Dir}}' github.com/bsv-blockchain/teranode)/services/legacy/peer/*.go | sort -u`
+// and give any new field its Teranode default here: a zero value is not a
+// safe default for a timeout or a divisor.
 func legacySettings() *settings.Settings {
 	return &settings.Settings{Legacy: settings.LegacySettings{
 		PeerIdleTimeout:                    125 * time.Second,
@@ -1491,19 +1501,42 @@ func legacySettings() *settings.Settings {
 		BlockDownloadTimeoutBasePercent:    100,
 		BlockDownloadTimeoutBaseIBDPercent: 600,
 		BlockDownloadTimeoutPerPeerPercent: 50,
+		BlockDownloadWindow:                1024,
+		MaxBlocksInTransitPerPeer:          16,
 	}}
 }
 
 // peerConfig is the outbound peer config shared by probes and relay
 // connections. DisableRelayTx asks the remote not to inv its own mempool
 // traffic to us: we only ever announce.
-func peerConfig(params *chaincfg.Params, listeners peer.MessageListeners) *peer.Config {
+//
+// allowSelfConnect exists for tests only: the legacy peer keeps its sent
+// version nonces in a package-global map, so when the fake SV node and the
+// client share a process each side sees the other's nonce and drops the
+// connection as "connected to self". Production always passes false.
+func peerConfig(params *chaincfg.Params, listeners peer.MessageListeners, allowSelfConnect bool) *peer.Config {
+	if listeners.OnRead == nil {
+		listeners.OnRead = dropBlockSenders
+	}
 	return &peer.Config{
-		UserAgentName:    userAgentName,
-		UserAgentVersion: userAgentVersion(),
-		ChainParams:      params,
-		DisableRelayTx:   true,
-		Listeners:        listeners,
+		UserAgentName:          userAgentName,
+		UserAgentVersion:       userAgentVersion(),
+		ChainParams:            params,
+		DisableRelayTx:         true,
+		Listeners:              listeners,
+		TstAllowSelfConnection: allowSelfConnect,
+	}
+}
+
+// dropBlockSenders disconnects a peer that sends block data. We never ask
+// for blocks, so any that arrive are unsolicited. The legacy peer decodes a
+// block into memory before any listener runs, so the first one cannot be
+// refused, but its sender does not get to send a second; the relay pool runs
+// inside the memory-constrained propagation pod.
+func dropBlockSenders(p *peer.Peer, _ int, msg wire.Message, _ error) {
+	switch msg.(type) {
+	case *wire.MsgBlock, *wire.MsgMerkleBlock, *wire.MsgCmpctBlock, *wire.MsgBlockTxn:
+		p.DisconnectWithInfo("sent unsolicited block data")
 	}
 }
 
@@ -1548,6 +1581,7 @@ import (
 	"context"
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-wire"
@@ -1555,6 +1589,10 @@ import (
 
 	"github.com/bsv-blockchain/broadcaster/config"
 )
+
+// dnsLookupTimeout bounds each seed or static-peer resolution so one slow
+// resolver cannot hold up the tracker's startup.
+const dnsLookupTimeout = 5 * time.Second
 
 // lookupFunc resolves a hostname; injectable so tests never hit DNS.
 type lookupFunc func(ctx context.Context, host string) ([]net.IP, error)
@@ -1590,7 +1628,9 @@ func resolveHosts(ctx context.Context, hosts []string, defaultPort string, looku
 			out = append(out, net.JoinHostPort(ip.String(), port))
 			continue
 		}
-		ips, err := lookup(ctx, host)
+		lctx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
+		ips, err := lookup(lctx, host)
+		cancel()
 		if err != nil {
 			continue
 		}
@@ -1824,6 +1864,7 @@ import (
 func newTestProber(allowPrivate bool) *wireProber {
 	p := newWireProber(testParams, zap.NewNop(), allowPrivate)
 	p.addrWait = time.Second
+	p.allowSelfConnect = true // client and fake node share a process
 	return p
 }
 
@@ -1936,6 +1977,8 @@ type wireProber struct {
 	// reply ends the wait early.
 	addrWait     time.Duration
 	allowPrivate bool
+	// allowSelfConnect is set only by tests; see peerConfig.
+	allowSelfConnect bool
 }
 
 func newWireProber(params *chaincfg.Params, logger *zap.Logger, allowPrivate bool) *wireProber {
@@ -1973,7 +2016,7 @@ func (w *wireProber) Probe(ctx context.Context, addr string) (ProbeResult, error
 			}
 		},
 	}
-	p, err := peer.NewOutboundPeer(w.ulog, w.settings, peerConfig(w.params, listeners), addr)
+	p, err := peer.NewOutboundPeer(w.ulog, w.settings, peerConfig(w.params, listeners, w.allowSelfConnect), addr)
 	if err != nil {
 		_ = conn.Close()
 		return ProbeResult{}, fmt.Errorf("peer %s: %w", addr, err)
@@ -2033,7 +2076,7 @@ func (w *wireProber) dialable(list []*wire.NetAddress) []string {
 - [ ] **Step 5: Run tests**
 
 Run: `go test ./svnode/ -run TestProbe -v -race`
-Expected: PASS. If the handshake times out, check that both sides use `testParams` and that the fake sets `TstAllowSelfConnection`.
+Expected: PASS. If the handshake times out, check that both sides use `testParams` and that both the fake and the test prober allow self-connection.
 
 - [ ] **Step 6: Commit**
 
@@ -3171,6 +3214,7 @@ func startTestPool(t *testing.T, node *fakeNode) *RelayPool {
 	}
 	r := newRelayPool(cfg, "regtest", testParams, zap.NewNop(), st)
 	r.maintainEvery = 50 * time.Millisecond
+	r.allowSelfConnect = true // pool and fake node share a process
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = r.Start(ctx); close(done) }()
@@ -3292,6 +3336,12 @@ type RelayPool struct {
 	maintainEvery time.Duration
 	reloadEvery   time.Duration
 	rotateEvery   time.Duration
+	// quiet is set on networks with no SV seeds and no static peers
+	// (teratestnet, tstn): there is nothing to relay to, so the pool logs
+	// that once instead of warning every minute.
+	quiet bool
+	// allowSelfConnect is set only by tests; see peerConfig.
+	allowSelfConnect bool
 
 	mu           sync.Mutex
 	conns        map[string]*relayConn
@@ -3334,6 +3384,7 @@ func newRelayPool(cfg config.SVNodesConfig, network string, params *chaincfg.Par
 		rnd:   rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0)), //nolint:gosec // peer selection jitter, not security
 		maintainEvery: 5 * time.Second, reloadEvery: time.Minute, rotateEvery: 10 * time.Minute,
 		conns: map[string]*relayConn{}, pending: map[string]bool{}, cooldown: map[string]time.Time{},
+		quiet:   len(seedHosts(cfg, params)) == 0 && len(cfg.StaticPeers) == 0,
 		stopped: make(chan struct{}),
 	}
 }
@@ -3351,6 +3402,9 @@ func (r *RelayPool) Relay(rawTxs [][]byte) {
 }
 
 func (r *RelayPool) Start(ctx context.Context) error {
+	if r.quiet {
+		r.logger.Info("no SV seeds or static peers for this network; relaying only to peers found in sv_peers", zap.String("network", r.network))
+	}
 	r.wg.Add(1)
 	go r.announceLoop(ctx)
 	r.maintain(ctx)
@@ -3379,10 +3433,19 @@ func (r *RelayPool) Stop() error {
 	return nil
 }
 
+// shutdown closes stopped and snapshots conns under one lock; connect checks
+// stopped under the same lock before registering a connection, so no
+// connection can slip in after the snapshot and outlive the pool.
 func (r *RelayPool) shutdown() {
 	r.stopOnce.Do(func() {
+		r.mu.Lock()
 		close(r.stopped)
-		for _, c := range r.snapshotConns() {
+		conns := make([]*relayConn, 0, len(r.conns))
+		for _, c := range r.conns {
+			conns = append(conns, c)
+		}
+		r.mu.Unlock()
+		for _, c := range conns {
 			c.peer.DisconnectWithInfo("shutting down")
 		}
 		r.wg.Wait()
@@ -3506,7 +3569,7 @@ func (r *RelayPool) maintain(ctx context.Context) {
 	for _, a := range picks {
 		r.pending[a] = true
 	}
-	noPeers := len(r.conns) == 0 && len(picks) == 0 && now.Sub(r.lastNoPeers) >= time.Minute
+	noPeers := !r.quiet && len(r.conns) == 0 && len(picks) == 0 && now.Sub(r.lastNoPeers) >= time.Minute
 	if noPeers {
 		r.lastNoPeers = now
 	}
@@ -3569,7 +3632,7 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 			r.logger.Debug("sv peer rejected tx", zap.String("peer", addr), zap.String("txid", m.Hash.String()), zap.String("reason", m.Reason))
 		},
 	}
-	p, err := peer.NewOutboundPeer(r.ulog, r.settings, peerConfig(r.params, listeners), addr)
+	p, err := peer.NewOutboundPeer(r.ulog, r.settings, peerConfig(r.params, listeners, r.allowSelfConnect), addr)
 	if err != nil {
 		_ = conn.Close()
 		r.coolDown(addr, relayCooldown)
@@ -3591,6 +3654,14 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 	}
 
 	r.mu.Lock()
+	select {
+	case <-r.stopped:
+		r.mu.Unlock()
+		p.DisconnectWithInfo("shutting down")
+		p.WaitForDisconnect()
+		return
+	default:
+	}
 	r.conns[addr] = c
 	n := len(r.conns)
 	r.mu.Unlock()
@@ -3722,9 +3793,44 @@ func TestRelayAccepted_NothingAcceptedOrNoRelayer(t *testing.T) {
 }
 ```
 
+Also append, to `services/propagation/relay_test.go`, a test through the real batch path (the fixture helpers `newMockStore`, `newPropagator`, `handleAndFlush`, `makePropMsg` live in `propagator_test.go`):
+
+```go
+// The batch path relays what Teranode accepted: every tx here, since the
+// fake Teranode answers 200 for the whole batch.
+func TestProcessBatch_RelaysAcceptedToSV(t *testing.T) {
+	merkleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer merkleSrv.Close()
+	teranodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer teranodeSrv.Close()
+
+	p := newPropagator(merkleSrv.URL, teranodeSrv.URL, newMockStore())
+	rel := &recordingRelayer{}
+	p.SetRelayer(rel)
+	for _, txid := range []string{"txa", "txb", "txc"} {
+		if err := p.handleMessage(context.Background(), consumerMsg(makePropMsg(txid))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := flushSync(t, p); err != nil {
+		t.Fatal(err)
+	}
+	p.WaitForBatches()
+	var n int
+	for _, batch := range rel.got {
+		n += len(batch)
+	}
+	if n != 3 {
+		t.Fatalf("relayed %d txs, want 3 (batches %v)", n, rel.got)
+	}
+}
+```
+
+(add `context`, `net/http`, `net/http/httptest` to the test file's imports.) A rejected-tx path is covered by the `relayAccepted` unit test; reproducing Teranode's failure body here would duplicate `teranode_reason_contract_test.go`.
+
 - [ ] **Step 2: Run to verify failure**
 
-Run: `go test ./services/propagation/ -run TestRelayAccepted -v`
+Run: `go test ./services/propagation/ -run 'TestRelayAccepted|TestProcessBatch_RelaysAcceptedToSV' -v`
 Expected: FAIL — `p.SetRelayer undefined`.
 
 - [ ] **Step 3: Implement**
@@ -4023,7 +4129,7 @@ sv_nodes:
     peers: 8              # outbound SV connections per propagation pod; 0 = no relay
     queue_size: 1000      # accepted-tx batches buffered; full queue drops
     cache_ttl_seconds: 120
-    cache_max_bytes: 268435456
+    cache_max_bytes: 67108864   # resident in the propagation pod; mind its memory limit
 ```
 
 - [ ] **Step 2: Write `docs/sv-nodes.md`** — one page, covering: what it does (two components and where they run), the status contract (Teranode is the verdict; SV relay best-effort, only Teranode-accepted txs, never REJECTED by SV), config table (copy the block above), networking requirement (egress 8333/18333; flux egress policy), observability (`/health` `sv_nodes`, the five metrics with one line each, `sv-tracker` / `sv-relay` log names), troubleshooting (all peers unreachable → egress; pool idle on teratestnet → static peers; many `below_feefilter` → peers' fee floor above ours; `dropped_queue` → raise `queue_size` or `relay.peers` is too slow), and how to turn it off (`BSV_BROADCASTER_SV_NODES_ENABLED=false`).
@@ -4066,7 +4172,8 @@ Write a scratch config (in `$PANE_SCRATCH_DIR` or the session scratchpad, not th
 
 - logs from `sv-tracker` show probes; `curl -s localhost:<health port>/metrics | grep bsv_broadcaster_sv_peers` shows `reachable` > 0 after a few minutes;
 - `bsv_broadcaster_sv_relay_connected` reaches 8 (or the number of reachable peers);
-- api `/health` shows `sv_nodes.peers.reachable` > 0.
+- api `/health` shows `sv_nodes.peers.reachable` > 0;
+- `bsv_broadcaster_sv_peers{state="unverified"}` trends down rather than growing: the crawler manages ~25 probes/min at 16 workers, so a backlog that keeps rising means `crawler.workers` is too low for the network.
 
 Submitting a real testnet tx to see `sv_relay_txs_total{outcome="served"}` rise requires a funded testnet key; do it only if one is at hand, and note in the PR if it was skipped.
 
