@@ -269,3 +269,30 @@ func TestRelayPool_StopCancelsDial(t *testing.T) {
 	}
 	<-done
 }
+
+// blockingListStore's ListSVPeers hangs until its ctx ends, like a store that
+// is down.
+type blockingListStore struct{ *memPeerStore }
+
+func (blockingListStore) ListSVPeers(ctx context.Context, _ string) ([]store.SVPeer, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestRelayPool_ReadyDoesNotWaitOnStore: readiness never depends on SV state,
+// so a hung sv_peers read must not delay the ready signal.
+func TestRelayPool_ReadyDoesNotWaitOnStore(t *testing.T) {
+	cfg := config.SVNodesConfig{Relay: config.SVRelayConfig{Peers: 1, QueueSize: 1, CacheTTLSeconds: 60, CacheMaxBytes: 1024}}
+	r := newRelayPool(cfg, "regtest", testParams, zap.NewNop(), blockingListStore{newMemPeerStore()})
+	ready := make(chan struct{})
+	r.NotifyReady(func() { close(ready) })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = r.Start(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("ready waited on the sv_peers read")
+	}
+}

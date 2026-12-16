@@ -157,6 +157,9 @@ func batchBytes(rawTxs [][]byte) int64 {
 }
 
 func (r *RelayPool) Start(ctx context.Context) error {
+	// Ready first: relay is best-effort, so readiness never depends on SV
+	// state, and the first maintain reads sv_peers (up to storeOpTimeout).
+	r.SignalReady()
 	if !r.goTracked(func() { r.announceLoop(ctx) }) {
 		return nil // stopped before it started
 	}
@@ -164,7 +167,6 @@ func (r *RelayPool) Start(ctx context.Context) error {
 		r.logger.Info("no SV seeds or static peers for this network; relaying only to peers found in sv_peers", zap.String("network", r.network))
 	}
 	r.maintain(ctx)
-	r.SignalReady()
 
 	ticker := time.NewTicker(r.maintainEvery)
 	defer ticker.Stop()
