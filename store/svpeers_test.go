@@ -26,7 +26,7 @@ func TestSVPeerValidate(t *testing.T) {
 		"empty addr":          func(p *SVPeer) { p.Addr = "" },
 		"empty network":       func(p *SVPeer) { p.Network = "" },
 		"unknown state":       func(p *SVPeer) { p.State = "sleepy" },
-		"unknown source":      func(p *SVPeer) { p.Source = "rumour" },
+		"unknown source":      func(p *SVPeer) { p.Source = "rumor" },
 		"services overflow":   func(p *SVPeer) { p.Services = math.MaxInt64 + 1 },
 		"negative failures":   func(p *SVPeer) { p.ConsecutiveFailures = -1 },
 		"negative latency ms": func(p *SVPeer) { p.HandshakeLatencyMs = -1 },
