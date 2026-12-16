@@ -26,7 +26,7 @@ This change makes broadcaster:
 | Does SV relay affect tx status? | No. Best-effort relay. Teranode stays the only source of verdicts; SV `reject`s are logged and counted only. |
 | Where does it run? | Mirrors the Teranode split: `p2p-client` discovers and maintains the shared `sv_peers` table; each `propagation` pod holds its own outbound relay pool. |
 | When is a tx relayed? | Only after at least one Teranode accepted it in that batch (or a reaper retry). Never relay a tx no Teranode accepted — protects our ban score with SV peers. |
-| Protocol implementation | Reuse Teranode's `services/legacy/peer` and `services/legacy/addrmgr` (teranode v0.16.1, already a dependency) behind an `svnode` package boundary. |
+| Protocol implementation | Reuse Teranode's `services/legacy/peer` (teranode v0.16.1, already a dependency) for the wire protocol, and `services/legacy/addrmgr`'s routability check, behind an `svnode` package boundary. The `sv_peers` store table is the address book; we do not run an `AddrManager` instance (it would be a second, unshared source of truth). |
 
 Rejected alternatives: a purpose-built peer layer on `go-wire` (more protocol
 code we would own) and `libsv/go-p2p` (deprecated, go-bt v1, no discovery).
@@ -48,11 +48,11 @@ code needs:
 
 Owns discovery and peer state.
 
-- Seeds a Teranode `addrmgr.AddrManager` (data dir under
-  `p2p.storage_path`) from the network's DNS seeds (`go-chaincfg` params, or
+- Seeds its table from the network's DNS seeds (`go-chaincfg` params, or
   `sv_nodes.dns_seeds` when set) and `sv_nodes.static_peers`.
 - Runs a bounded crawler: dial → version/verack → `getaddr` → collect `addr`
-  for ~10 s → disconnect. Feeds addresses back into addrmgr and the store.
+  for up to ~5 s → disconnect. Gossiped addresses that pass
+  `addrmgr.IsRoutable` are added to the table.
 - Writes per-peer state to the `sv_peers` store table.
 - Runs whether or not `p2p.datahub_discovery` is enabled.
 
@@ -95,7 +95,9 @@ registry's pattern.
 | `consecutive_failures` | reset on success |
 | `next_attempt_at` | crawler schedule |
 | `handshake_latency_ms` | last successful handshake round trip |
-| `last_relay_at`, `reject_count_24h` | relay feedback written by propagation pods, rate-limited |
+
+Relay feedback (rejects per peer) stays in each propagation pod's memory and
+drives that pod's rotation; it is not written back to the store.
 
 Writes are idempotent upserts. Several `p2p-client` replicas only duplicate
 some probing; no leader election.
@@ -114,10 +116,9 @@ some probing; no leader election.
      `crawler.reprobe_interval` (30 m).
    - Failure → increment `consecutive_failures`, `unreachable`, exponential
      backoff from 5 m to `crawler.max_backoff` (24 h).
-   - `incompatible` when the peer lacks `NODE_NETWORK`, reports a height far
-     below our chaintracks tip, or presents a non-node user agent (crawler,
-     SPV client). Teranode legacy listeners count as `reachable`; relaying to
-     them is redundant but harmless.
+   - `incompatible` when the peer lacks `NODE_NETWORK` or sends an empty user
+     agent; re-probed at `crawler.max_backoff`. Teranode legacy listeners
+     count as `reachable`; relaying to them is redundant but harmless.
 4. **Prune.** Delete rows `unreachable` for longer than
    `crawler.prune_after` (7 d). Cap total rows at `crawler.max_tracked`
    (5000), evicting the oldest unreachable first. Static peers are never
@@ -127,7 +128,7 @@ some probing; no leader election.
 
 - **Peer selection:** reachable rows, prefer low handshake latency, randomize,
   spread across /16 subnets. Replace dropped peers within seconds; every
-  10 minutes rotate out the worst peer by reject rate / ping latency. Reload
+  10 minutes rotate out the peer with the most rejects (if any). Reload
   candidates from `sv_peers` every minute.
 - **Announce:** batch `inv` (≤ 50 000 entries per message). The legacy peer's
   known-inventory set prevents re-announcing a txid to the same peer.
@@ -137,9 +138,9 @@ some probing; no leader election.
   `relay.cache_max_bytes` 256 MiB, oldest evicted first). Never serve a tx we
   did not announce.
 - **Feedback:** `reject` → debug log (txid, peer, reason) +
-  `sv_relay_rejects_total{reason}`; also feeds rotation and
-  `sv_peers.reject_count_24h`. Each served `tx` → `sv_relay_tx_served_total`
-  (the best available signal that an SV node took it).
+  `sv_relay_rejects_total{reason}`; also feeds rotation. Each served `tx` →
+  `sv_relay_txs_total{outcome="served"}` (the best available signal that an
+  SV node took it).
 - **Shutdown:** stop accepting relays, drain in-flight getdata (≤ 5 s),
   disconnect.
 
@@ -156,14 +157,14 @@ sv_nodes:
   allow_private: false       # ssrfguard rule, same as datahub URLs
   crawler:
     workers: 16
-    reprobe_interval: 30m
-    max_backoff: 24h
-    prune_after: 168h
+    reprobe_interval_seconds: 1800
+    max_backoff_seconds: 86400
+    prune_after_hours: 168
     max_tracked: 5000
   relay:
     peers: 8
     queue_size: 10000
-    cache_ttl: 2m
+    cache_ttl_seconds: 120
     cache_max_bytes: 268435456
 ```
 
@@ -178,12 +179,16 @@ Per network:
 
 ## Observability
 
-- `/health` gains an `sv_nodes` block: enabled flag, peer counts by state,
-  relay pool connected peers.
-- Gauges: `sv_peers{state}`, `sv_relay_connected`.
-- Counters: `sv_relay_tx_announced_total`, `sv_relay_tx_served_total`,
-  `sv_relay_rejects_total{reason}`, `sv_relay_dropped_total`,
-  `sv_relay_convert_errors_total`, `sv_crawler_dials_total{result}`.
+- api-server `/health` gains an `sv_nodes` block: enabled flag and peer
+  counts by state (read from the store). Relay connections live in the
+  propagation pods, so they are reported by the `sv_relay_connected` gauge,
+  not `/health`.
+- Gauges (all prefixed `bsv_broadcaster_`): `sv_peers{state}`,
+  `sv_relay_connected`.
+- Counters: `sv_crawler_probes_total{outcome}`,
+  `sv_relay_txs_total{outcome}` (announced, served, notfound, dropped_queue,
+  dropped_peer_queue, convert_error, below_feefilter),
+  `sv_relay_rejects_total{reason}`.
 - Logs use the shared snake_case `logfields` canon.
 
 Readiness never depends on SV state.
@@ -195,8 +200,8 @@ Readiness never depends on SV state.
 | DNS seed resolution fails | Retry with backoff; keep probing known peers |
 | No reachable SV peers | Pool idles; gauge 0; warn log rate-limited to one a minute; propagation unaffected |
 | Peer disconnects / misbehaves | Replace; count the failure against its row |
-| Relay queue full | Drop; `sv_relay_dropped_total` |
-| EF → standard conversion fails | Skip that tx; `sv_relay_convert_errors_total`; Teranode status unaffected |
+| Relay queue full | Drop; `sv_relay_txs_total{outcome="dropped_queue"}` |
+| EF → standard conversion fails | Skip that tx; `sv_relay_txs_total{outcome="convert_error"}`; Teranode status unaffected |
 | `p2p-client` not deployed | `sv_peers` empty → pool connects to `static_peers` directly, warns once |
 | Egress blocked (8333 / 18333) | Peers go `unreachable`; visible in `/health`. Deployment adds the egress rule in flux. |
 
@@ -211,9 +216,11 @@ Readiness never depends on SV state.
 - **Propagator:** only Teranode-accepted txs reach `Relay`; relay never alters
   statuses; a full queue does not block; EF input reaches the fake peer as
   standard bytes; reaper rebroadcast success also relays.
-- **e2e (tag-gated):** a `bitcoin-sv` regtest container in the harness; submit
-  through broadcaster, assert the tx is in the SV node's mempool
-  (`getrawmempool`).
+- **Live verification:** run `--mode all` against testnet, confirm peers go
+  `reachable`, the pool connects, and `sv_relay_txs_total{outcome="served"}`
+  rises after submitting a tx.
+- **Follow-up (not in this change):** a tag-gated e2e scenario with a
+  `bitcoin-sv` regtest container asserting the tx reaches its mempool.
 
 ## Out of scope
 
