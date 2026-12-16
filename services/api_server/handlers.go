@@ -611,8 +611,16 @@ func normalizeEndpointURL(u string) string {
 	return strings.TrimSuffix(strings.TrimSpace(u), "/")
 }
 
+// healthSVPeersTTL bounds how often /health re-reads sv_peers. That table
+// changes slowly (the crawler reprobes a peer every half hour or so) and
+// each read is a full scan of the network's rows, so its cache is much
+// longer than healthTipTTL's.
+const healthSVPeersTTL = 30 * time.Second
+
 // svNodes returns the /health sv_nodes block, re-reading sv_peers at most
-// once per healthTipTTL. nil (omitted) without a store.
+// once per healthSVPeersTTL. nil (block omitted) without a store; just
+// {"enabled":false} when sv_nodes is disabled; peers omitted until a read
+// succeeds (a failed refresh keeps the last counts).
 func (s *Server) svNodes(ctx context.Context) *svNodesHealth {
 	if s.store == nil {
 		return nil
@@ -623,7 +631,7 @@ func (s *Server) svNodes(ctx context.Context) *svNodesHealth {
 	}
 	s.svMu.Lock()
 	defer s.svMu.Unlock()
-	if s.svCounts == nil || time.Since(s.svFetchedAt) >= healthTipTTL {
+	if s.svCounts == nil || time.Since(s.svFetchedAt) >= healthSVPeersTTL {
 		rows, err := s.store.ListSVPeers(ctx, s.cfg.Network)
 		if err != nil {
 			s.logger.Debug("health sv-peers read failed", zap.Error(err))

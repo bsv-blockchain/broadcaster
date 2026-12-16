@@ -3,6 +3,7 @@ package api_server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -449,5 +450,56 @@ func TestHandleHealth_SVNodesCounts(t *testing.T) {
 	}
 	if !raw.SVNodes.Enabled || raw.SVNodes.Peers["reachable"] != 2 || raw.SVNodes.Peers["unreachable"] != 1 {
 		t.Fatalf("sv_nodes = %+v (body=%s)", raw.SVNodes, body)
+	}
+}
+
+// errSVPeersStore fails every sv_peers read.
+type errSVPeersStore struct{ svPeersStore }
+
+func (errSVPeersStore) ListSVPeers(context.Context, string) ([]store.SVPeer, error) {
+	return nil, errors.New("store down")
+}
+
+// healthSVNodesRaw returns /health's raw sv_nodes value, or nil when the key
+// is absent.
+func healthSVNodesRaw(t *testing.T, srv *Server) json.RawMessage {
+	t.Helper()
+	_, _, body := doHealth(t, srv)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	return raw["sv_nodes"]
+}
+
+func TestHandleHealth_SVNodesDisabled(t *testing.T) {
+	srv := &Server{
+		cfg:    &config.Config{Network: "mainnet", SVNodes: config.SVNodesConfig{Enabled: false}},
+		logger: zap.NewNop(),
+		store:  svPeersStore{rows: []store.SVPeer{{Addr: "8.8.8.8:8333", State: store.SVPeerStateReachable}}},
+	}
+	if got := string(healthSVNodesRaw(t, srv)); got != `{"enabled":false}` {
+		t.Fatalf("sv_nodes = %s, want {\"enabled\":false}", got)
+	}
+}
+
+func TestHandleHealth_SVNodesStoreErrorOmitsPeers(t *testing.T) {
+	srv := &Server{
+		cfg:    &config.Config{Network: "mainnet", SVNodes: config.SVNodesConfig{Enabled: true}},
+		logger: zap.NewNop(),
+		store:  errSVPeersStore{},
+	}
+	if got := string(healthSVNodesRaw(t, srv)); got != `{"enabled":true}` {
+		t.Fatalf("sv_nodes = %s, want {\"enabled\":true} with peers omitted", got)
+	}
+}
+
+func TestHandleHealth_SVNodesNoStoreOmitsBlock(t *testing.T) {
+	srv := &Server{
+		cfg:    &config.Config{Network: "mainnet", SVNodes: config.SVNodesConfig{Enabled: true}},
+		logger: zap.NewNop(),
+	}
+	if got := healthSVNodesRaw(t, srv); got != nil {
+		t.Fatalf("sv_nodes = %s, want the block omitted without a store", got)
 	}
 }
