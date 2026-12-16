@@ -93,7 +93,7 @@ func runWithSharedStore(m *testing.M) (int, func()) {
 	return m.Run(), cleanup
 }
 
-const truncateSQL = `TRUNCATE transactions, bumps, stumps, submissions, leases, datahub_endpoints, peer_policies, block_processing, api_keys, api_quota`
+const truncateSQL = `TRUNCATE transactions, bumps, stumps, submissions, leases, datahub_endpoints, peer_policies, sv_peers, block_processing, api_keys, api_quota`
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()

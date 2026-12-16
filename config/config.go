@@ -131,6 +131,7 @@ type Config struct {
 	Teranode      TeranodeConfig      `mapstructure:"teranode"`
 	MerkleService MerkleServiceConfig `mapstructure:"merkle_service"`
 	P2P           P2PConfig           `mapstructure:"p2p"`
+	SVNodes       SVNodesConfig       `mapstructure:"sv_nodes"`
 	Health        HealthConfig        `mapstructure:"health"`
 	Telemetry     TelemetryConfig     `mapstructure:"telemetry"`
 	Propagation   PropagationConfig   `mapstructure:"propagation"`
@@ -739,6 +740,47 @@ type P2PConfig struct {
 	StoragePath      string   `mapstructure:"storage_path"`
 	EnableMDNS       bool     `mapstructure:"enable_mdns"`
 	AllowPrivateURLs bool     `mapstructure:"allow_private_urls"`
+}
+
+// SVNodesConfig controls SV node tracking and relay (svnode package). The
+// tracker runs in p2p-client mode and crawls DNS seeds plus addr gossip into
+// the shared sv_peers table; the relay pool runs in propagation mode and
+// announces every Teranode-accepted tx to Relay.Peers SV nodes. Relay is
+// best-effort: it never changes a tx's status.
+type SVNodesConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// StaticPeers are host:port SV nodes that are always tracked, never
+	// pruned, and dialed directly when the sv_peers table is empty (e.g. no
+	// p2p-client deployed).
+	StaticPeers []string `mapstructure:"static_peers"`
+	// DNSSeeds overrides the network's go-chaincfg DNS seeds when set.
+	DNSSeeds []string `mapstructure:"dns_seeds"`
+	// AllowPrivate admits private/loopback addresses from seeds and gossip
+	// (regtest, labs). Off in production: gossip is unauthenticated.
+	AllowPrivate bool            `mapstructure:"allow_private"`
+	Crawler      SVCrawlerConfig `mapstructure:"crawler"`
+	Relay        SVRelayConfig   `mapstructure:"relay"`
+}
+
+// SVCrawlerConfig tunes the svnode tracker's probe loop.
+type SVCrawlerConfig struct {
+	Workers                int `mapstructure:"workers"`
+	ReprobeIntervalSeconds int `mapstructure:"reprobe_interval_seconds"`
+	MaxBackoffSeconds      int `mapstructure:"max_backoff_seconds"`
+	PruneAfterHours        int `mapstructure:"prune_after_hours"`
+	MaxTracked             int `mapstructure:"max_tracked"`
+}
+
+// SVRelayConfig tunes each propagation pod's relay pool.
+type SVRelayConfig struct {
+	// Peers is the number of outbound SV connections per pod; 0 disables
+	// relay in this pod while leaving tracking on.
+	Peers int `mapstructure:"peers"`
+	// QueueSize is the number of accepted-tx batches buffered for relay;
+	// a full queue drops the batch rather than slowing propagation.
+	QueueSize       int `mapstructure:"queue_size"`
+	CacheTTLSeconds int `mapstructure:"cache_ttl_seconds"`
+	CacheMaxBytes   int `mapstructure:"cache_max_bytes"`
 }
 
 type HealthConfig struct {
@@ -1858,6 +1900,24 @@ func setDefaults() {
 	viper.SetDefault("p2p.enable_mdns", false)
 	viper.SetDefault("p2p.allow_private_urls", false)
 
+	viper.SetDefault("sv_nodes.enabled", true)
+	// Slice keys need a default too, or AutomaticEnv never binds
+	// BSV_BROADCASTER_SV_NODES_STATIC_PEERS / _DNS_SEEDS.
+	viper.SetDefault("sv_nodes.static_peers", []string{})
+	viper.SetDefault("sv_nodes.dns_seeds", []string{})
+	viper.SetDefault("sv_nodes.allow_private", false)
+	viper.SetDefault("sv_nodes.crawler.workers", 16)
+	viper.SetDefault("sv_nodes.crawler.reprobe_interval_seconds", 1800)
+	viper.SetDefault("sv_nodes.crawler.max_backoff_seconds", 86400)
+	viper.SetDefault("sv_nodes.crawler.prune_after_hours", 168)
+	viper.SetDefault("sv_nodes.crawler.max_tracked", 5000)
+	viper.SetDefault("sv_nodes.relay.peers", 8)
+	viper.SetDefault("sv_nodes.relay.queue_size", 1000)
+	viper.SetDefault("sv_nodes.relay.cache_ttl_seconds", 120)
+	// 64 MiB covers the 2-minute window at well over 1000 tx/s of typical
+	// sizes; it is resident in the propagation pod, which runs tight on memory.
+	viper.SetDefault("sv_nodes.relay.cache_max_bytes", 64<<20)
+
 	viper.SetDefault("webhook.max_retries", 10)
 	viper.SetDefault("webhook.expiration_minutes", 60*24)
 	viper.SetDefault("webhook.initial_backoff_ms", 5000)
@@ -2187,7 +2247,44 @@ func validate(cfg *Config) error {
 			return fmt.Errorf("telemetry.sample_ratio must be between 0 and 1, got %v", cfg.Telemetry.SampleRatio)
 		}
 	}
+	if err := validateSVNodes(cfg.SVNodes); err != nil {
+		return err
+	}
 	return validateAccessControl(cfg)
+}
+
+// validateSVNodes checks sv_nodes only when it is enabled, so a deployment
+// that turns the feature off is never blocked by its tuning knobs.
+func validateSVNodes(sv SVNodesConfig) error {
+	if !sv.Enabled {
+		return nil
+	}
+	for _, p := range sv.StaticPeers {
+		if host, port, err := net.SplitHostPort(p); err != nil || host == "" || port == "" {
+			return fmt.Errorf("sv_nodes.static_peers entry %q must be host:port", p)
+		}
+	}
+	switch {
+	case sv.Crawler.Workers <= 0:
+		return fmt.Errorf("sv_nodes.crawler.workers must be positive, got %d", sv.Crawler.Workers)
+	case sv.Crawler.ReprobeIntervalSeconds <= 0:
+		return fmt.Errorf("sv_nodes.crawler.reprobe_interval_seconds must be positive, got %d", sv.Crawler.ReprobeIntervalSeconds)
+	case sv.Crawler.MaxBackoffSeconds <= 0:
+		return fmt.Errorf("sv_nodes.crawler.max_backoff_seconds must be positive, got %d", sv.Crawler.MaxBackoffSeconds)
+	case sv.Crawler.PruneAfterHours <= 0:
+		return fmt.Errorf("sv_nodes.crawler.prune_after_hours must be positive, got %d", sv.Crawler.PruneAfterHours)
+	case sv.Crawler.MaxTracked <= 0:
+		return fmt.Errorf("sv_nodes.crawler.max_tracked must be positive, got %d", sv.Crawler.MaxTracked)
+	case sv.Relay.Peers < 0:
+		return fmt.Errorf("sv_nodes.relay.peers must not be negative, got %d", sv.Relay.Peers)
+	case sv.Relay.QueueSize <= 0:
+		return fmt.Errorf("sv_nodes.relay.queue_size must be positive, got %d", sv.Relay.QueueSize)
+	case sv.Relay.CacheTTLSeconds <= 0:
+		return fmt.Errorf("sv_nodes.relay.cache_ttl_seconds must be positive, got %d", sv.Relay.CacheTTLSeconds)
+	case sv.Relay.CacheMaxBytes <= 0:
+		return fmt.Errorf("sv_nodes.relay.cache_max_bytes must be positive, got %d", sv.Relay.CacheMaxBytes)
+	}
+	return nil
 }
 
 // validateAdminPortCollisions rejects an admin.port that collides with

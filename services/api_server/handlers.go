@@ -478,6 +478,18 @@ type healthResponse struct {
 	// merkle-services (url, healthy, consecutive failures, open since).
 	// Omitted when the Merkle integration is disabled.
 	MerkleEndpoints []merkleservice.EndpointStatus `json:"merkle_endpoints,omitempty"`
+	// SVNodes summarizes tracked SV nodes by crawl state (from the shared
+	// sv_peers table). Relay connections live in propagation pods and are
+	// reported by the bsv_broadcaster_sv_relay_connected gauge instead.
+	SVNodes *svNodesHealth `json:"sv_nodes,omitempty"`
+}
+
+// svNodesHealth is /health's sv_nodes block: whether SV tracking/relay is
+// enabled, and (once a store read has succeeded) tracked peer counts by
+// crawl state.
+type svNodesHealth struct {
+	Enabled bool           `json:"enabled"`
+	Peers   map[string]int `json:"peers,omitempty"`
 }
 
 // datahubStatus is one entry of health.datahub_urls: the circuit-breaker view
@@ -599,6 +611,45 @@ func normalizeEndpointURL(u string) string {
 	return strings.TrimSuffix(strings.TrimSpace(u), "/")
 }
 
+// healthSVPeersTTL bounds how often /health re-reads sv_peers. That table
+// changes slowly (the crawler reprobes a peer every half hour or so) and
+// each read is a full scan of the network's rows, so its cache is much
+// longer than healthTipTTL's.
+const healthSVPeersTTL = 30 * time.Second
+
+// svNodes returns the /health sv_nodes block, re-reading sv_peers at most
+// once per healthSVPeersTTL. nil (block omitted) without a store; just
+// {"enabled":false} when sv_nodes is disabled; peers omitted until a read
+// succeeds (a failed refresh keeps the last counts).
+func (s *Server) svNodes(ctx context.Context) *svNodesHealth {
+	if s.store == nil {
+		return nil
+	}
+	h := &svNodesHealth{Enabled: s.cfg.SVNodes.Enabled}
+	if !h.Enabled {
+		return h
+	}
+	s.svMu.Lock()
+	defer s.svMu.Unlock()
+	if s.svCounts == nil || time.Since(s.svFetchedAt) >= healthSVPeersTTL {
+		rows, err := s.store.ListSVPeers(ctx, s.cfg.Network)
+		if err != nil {
+			s.logger.Debug("health sv-peers read failed", zap.Error(err))
+		} else {
+			counts := map[string]int{
+				store.SVPeerStateUnverified: 0, store.SVPeerStateReachable: 0,
+				store.SVPeerStateUnreachable: 0, store.SVPeerStateIncompatible: 0,
+			}
+			for _, r := range rows {
+				counts[r.State]++
+			}
+			s.svCounts, s.svFetchedAt = counts, time.Now()
+		}
+	}
+	h.Peers = s.svCounts
+	return h
+}
+
 func (s *Server) handleHealth(c *gin.Context) {
 	resp := healthResponse{
 		Healthy:     true,
@@ -621,6 +672,7 @@ func (s *Server) handleHealth(c *gin.Context) {
 			})
 		}
 	}
+	resp.SVNodes = s.svNodes(c.Request.Context())
 	c.JSON(http.StatusOK, resp)
 }
 

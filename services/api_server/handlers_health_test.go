@@ -3,6 +3,7 @@ package api_server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -411,5 +412,94 @@ func TestHandleHealth_NoStoreOmitsPolicy(t *testing.T) {
 	}
 	if got[0].Policy != nil {
 		t.Errorf("expected no policy without a store, got %+v", *got[0].Policy)
+	}
+}
+
+// svPeersStore backs TestHandleHealth_SVNodesCounts: a store.Store fake that
+// only answers the two reads /health's sv_nodes block needs.
+type svPeersStore struct {
+	store.Store
+
+	rows []store.SVPeer
+}
+
+func (s svPeersStore) ListSVPeers(context.Context, string) ([]store.SVPeer, error) {
+	return s.rows, nil
+}
+func (s svPeersStore) GetActiveTipBlockHeight(context.Context) (uint64, error) { return 0, nil }
+
+func TestHandleHealth_SVNodesCounts(t *testing.T) {
+	srv := &Server{
+		cfg:    &config.Config{Network: "mainnet", SVNodes: config.SVNodesConfig{Enabled: true}},
+		logger: zap.NewNop(),
+		store: svPeersStore{rows: []store.SVPeer{
+			{Addr: "8.8.8.8:8333", State: store.SVPeerStateReachable},
+			{Addr: "8.8.4.4:8333", State: store.SVPeerStateReachable},
+			{Addr: "1.1.1.1:8333", State: store.SVPeerStateUnreachable},
+		}},
+	}
+	_, _, body := doHealth(t, srv)
+	var raw struct {
+		SVNodes struct {
+			Enabled bool           `json:"enabled"`
+			Peers   map[string]int `json:"peers"`
+		} `json:"sv_nodes"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if !raw.SVNodes.Enabled || raw.SVNodes.Peers["reachable"] != 2 || raw.SVNodes.Peers["unreachable"] != 1 {
+		t.Fatalf("sv_nodes = %+v (body=%s)", raw.SVNodes, body)
+	}
+}
+
+// errSVPeersStore fails every sv_peers read.
+type errSVPeersStore struct{ svPeersStore }
+
+func (errSVPeersStore) ListSVPeers(context.Context, string) ([]store.SVPeer, error) {
+	return nil, errors.New("store down")
+}
+
+// healthSVNodesRaw returns /health's raw sv_nodes value, or nil when the key
+// is absent.
+func healthSVNodesRaw(t *testing.T, srv *Server) json.RawMessage {
+	t.Helper()
+	_, _, body := doHealth(t, srv)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	return raw["sv_nodes"]
+}
+
+func TestHandleHealth_SVNodesDisabled(t *testing.T) {
+	srv := &Server{
+		cfg:    &config.Config{Network: "mainnet", SVNodes: config.SVNodesConfig{Enabled: false}},
+		logger: zap.NewNop(),
+		store:  svPeersStore{rows: []store.SVPeer{{Addr: "8.8.8.8:8333", State: store.SVPeerStateReachable}}},
+	}
+	if got := string(healthSVNodesRaw(t, srv)); got != `{"enabled":false}` {
+		t.Fatalf("sv_nodes = %s, want {\"enabled\":false}", got)
+	}
+}
+
+func TestHandleHealth_SVNodesStoreErrorOmitsPeers(t *testing.T) {
+	srv := &Server{
+		cfg:    &config.Config{Network: "mainnet", SVNodes: config.SVNodesConfig{Enabled: true}},
+		logger: zap.NewNop(),
+		store:  errSVPeersStore{},
+	}
+	if got := string(healthSVNodesRaw(t, srv)); got != `{"enabled":true}` {
+		t.Fatalf("sv_nodes = %s, want {\"enabled\":true} with peers omitted", got)
+	}
+}
+
+func TestHandleHealth_SVNodesNoStoreOmitsBlock(t *testing.T) {
+	srv := &Server{
+		cfg:    &config.Config{Network: "mainnet", SVNodes: config.SVNodesConfig{Enabled: true}},
+		logger: zap.NewNop(),
+	}
+	if got := healthSVNodesRaw(t, srv); got != nil {
+		t.Fatalf("sv_nodes = %s, want the block omitted without a store", got)
 	}
 }
