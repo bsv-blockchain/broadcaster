@@ -42,7 +42,7 @@ func newTxCache(ttl time.Duration, maxBytes int) *txCache {
 // exceeds maxBytes bytes or an entry's ttl elapses. An entry whose own size
 // is bigger than the cache's entire budget can never fit no matter what is
 // evicted, so Put refuses it (returning false) without inserting it or
-// evicting anything else; every existing entry is left untouched. Task 15's
+// evicting anything else; every existing entry is left untouched. The
 // announce path skips a tx that Put rejects rather than announcing
 // something it could never serve back out of the cache.
 func (c *txCache) Put(h chainhash.Hash, tx *wire.MsgTx, size int) bool {
