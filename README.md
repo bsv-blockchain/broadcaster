@@ -329,6 +329,7 @@ For detailed architecture documentation, see [doc.md](doc.md).
 | [Deployment](doc.md#deployment) | Kubernetes manifests in [`deploy/`](deploy/) |
 | [API keys](docs/api-keys.md) | `Authorization: Bearer bsvb_…`, quota, and the auth store |
 | [SSE](docs/sse.md) | `GET /events` wire format, callback tokens, and reconnect |
+| [SV node tracking and relay](docs/sv-nodes.md) | Legacy SV node discovery and best-effort relay alongside Teranode propagation |
 | [Config examples](config.example.yaml) | Fully commented options; standalone profile in [`config.example.standalone.yaml`](config.example.standalone.yaml) |
 | [Package docs](https://pkg.go.dev/github.com/bsv-blockchain/broadcaster) | Godoc for the module |
 
