@@ -53,17 +53,8 @@ func FetchVerifiedBlockTxIDs(ctx context.Context, datahubURLs []string, blockHas
 	if maxContentBytes <= 0 {
 		maxContentBytes = DefaultMaxBlockContentBytes
 	}
-	rootMatches := func(_ []chainhash.Hash, served *chainhash.Hash) error {
-		if served == nil || !served.IsEqual(headerMerkleRoot) {
-			return fmt.Errorf("served merkle root %v, header has %s", served, headerMerkleRoot)
-		}
-		return nil
-	}
-	subtreeHashes, coinbaseBUMP, _, err := FetchBlockDataForBUMPWithOptions(ctx, datahubURLs, blockHash, 0, rootMatches, logger)
+	subtreeHashes, err := fetchVerifiedSubtreeList(ctx, datahubURLs, blockHash, headerMerkleRoot, logger)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrBlockContentsUnverifiable, blockHash, err)
-	}
-	if err := verifySubtreeList(subtreeHashes, coinbaseBUMP, headerMerkleRoot); err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrBlockContentsUnverifiable, blockHash, err)
 	}
 
@@ -83,6 +74,61 @@ func FetchVerifiedBlockTxIDs(ctx context.Context, datahubURLs []string, blockHas
 		}
 	}
 	return txids, nil
+}
+
+// fetchVerifiedSubtreeList reads the block's subtree list from the first
+// DataHub whose answer is proven against headerMerkleRoot: the header it
+// serves carries that root, its coinbase BUMP (if any) folds to it, and the
+// subtree list folds to it (verifySubtreeList). A block with no subtrees
+// holds only its coinbase, which is proven by the coinbase txid being the
+// header root itself; it returns an empty list.
+func fetchVerifiedSubtreeList(ctx context.Context, datahubURLs []string, blockHash string,
+	headerMerkleRoot *chainhash.Hash, logger *zap.Logger,
+) ([]chainhash.Hash, error) {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	if len(datahubURLs) == 0 {
+		return nil, errors.New("no DataHub URLs")
+	}
+	var urlErrors []string
+	for i, base := range datahubURLs {
+		hashes, err := func() ([]chainhash.Hash, error) {
+			data, _, err := fetchBlockBytes(ctx, base, blockHash, DefaultMaxBlockBytes)
+			if err != nil {
+				return nil, err
+			}
+			b, err := parseBlockBinaryFull(data)
+			if err != nil {
+				return nil, err
+			}
+			if b.headerMerkleRoot == nil || !b.headerMerkleRoot.IsEqual(headerMerkleRoot) {
+				return nil, fmt.Errorf("served merkle root %v, header has %s", b.headerMerkleRoot, headerMerkleRoot)
+			}
+			if len(b.subtreeHashes) == 0 {
+				if b.coinbaseTxID == nil || !b.coinbaseTxID.IsEqual(headerMerkleRoot) {
+					return nil, errors.New("block lists no subtrees and its coinbase is not the whole block")
+				}
+				return []chainhash.Hash{}, nil
+			}
+			if err := coinbaseBUMPReconciles(b.coinbaseBUMP, headerMerkleRoot); err != nil {
+				return nil, err
+			}
+			if err := verifySubtreeList(b.subtreeHashes, b.coinbaseBUMP, headerMerkleRoot); err != nil {
+				return nil, err
+			}
+			return b.subtreeHashes, nil
+		}()
+		if err == nil {
+			return hashes, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		logger.Debug("datahub block not proven against its header", zap.String("url", base), zap.Error(err))
+		urlErrors = append(urlErrors, fmt.Sprintf("url[%d] %q: %v", i, base, err))
+	}
+	return nil, errors.New(strings.Join(urlErrors, "; "))
 }
 
 // verifySubtreeList proves that subtreeHashes, as a DataHub served them, are

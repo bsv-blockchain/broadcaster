@@ -242,3 +242,64 @@ func TestFetchVerifiedBlockTxIDs_RejectsSwappedSubtree(t *testing.T) {
 		t.Errorf("swapped subtree: err = %v, want ErrBlockContentsUnverifiable", err)
 	}
 }
+
+// coinbaseOnlyBlock is a block holding only its coinbase, as teranode serves
+// it: no subtrees and no coinbase BUMP (testnet 1773592's winner was nearly
+// this; regtest's empty blocks are exactly this). root is what the header
+// carries.
+func coinbaseOnlyBlock(t *testing.T, root *chainhash.Hash) (blockBin []byte, coinbaseTxID chainhash.Hash) {
+	t.Helper()
+	cb := transaction.NewTransaction()
+	cb.AddInput(&transaction.TransactionInput{
+		SourceTXID:       &chainhash.Hash{},
+		SourceTxOutIndex: 0xffffffff,
+		UnlockingScript:  script.NewFromBytes([]byte{0x03, 0x07, 0x08, 0x09}),
+		SequenceNumber:   0xffffffff,
+	})
+	cb.AddOutput(&transaction.TransactionOutput{Satoshis: 50, LockingScript: script.NewFromBytes([]byte{0x51})})
+	coinbaseTxID = *cb.TxID()
+	if root == nil {
+		root = &coinbaseTxID
+	}
+	var bin bytes.Buffer
+	header := make([]byte, 80)
+	copy(header[36:68], root[:])
+	bin.Write(header)
+	bin.Write([]byte{0x01, 0x00, 0x00}) // txCount 1, sizeBytes, subtreeCount 0
+	bin.Write(cb.Bytes())
+	bin.Write([]byte{100, 0x00}) // block height, no coinbase BUMP
+	return bin.Bytes(), coinbaseTxID
+}
+
+func serveBlock(t *testing.T, blockHash string, blockBin []byte) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/block/"+blockHash {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(blockBin)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// TestFetchVerifiedBlockTxIDs_CoinbaseOnlyBlock: a block with no subtrees
+// holds nothing but its coinbase — provable only when the coinbase txid IS
+// the header's merkle root. Otherwise the block is unverifiable, never empty.
+func TestFetchVerifiedBlockTxIDs_CoinbaseOnlyBlock(t *testing.T) {
+	const hash = "00000000000000000000000000000000000000000000000000000000000000cd"
+	bin, cbID := coinbaseOnlyBlock(t, nil)
+	got, err := FetchVerifiedBlockTxIDs(context.Background(), []string{serveBlock(t, hash, bin)}, hash, &cbID, 0, nil)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("coinbase-only block = %v, %v; want an empty, proven list", got, err)
+	}
+
+	// The header claims more than the coinbase, but the DataHub lists no
+	// subtrees: that is a DataHub hiding the block's transactions.
+	other := leafHash(0x77)
+	bin, _ = coinbaseOnlyBlock(t, &other)
+	if _, err := FetchVerifiedBlockTxIDs(context.Background(), []string{serveBlock(t, hash, bin)}, hash, &other, 0, nil); !errors.Is(err, ErrBlockContentsUnverifiable) {
+		t.Errorf("subtree-less block whose coinbase is not the root: err = %v, want ErrBlockContentsUnverifiable", err)
+	}
+}

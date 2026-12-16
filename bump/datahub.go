@@ -250,21 +250,32 @@ func coinbaseBUMPReconciles(coinbaseBUMP []byte, headerMerkleRoot *chainhash.Has
 // "exactly at cap" (allowed) from "exceeded cap" (rejected) without ever
 // buffering more than the cap.
 func fetchBlockBinary(ctx context.Context, baseURL, blockHash string, maxBlockBytes int64) ([]chainhash.Hash, []byte, *chainhash.Hash, int, error) {
+	data, status, err := fetchBlockBytes(ctx, baseURL, blockHash, maxBlockBytes)
+	if err != nil {
+		return nil, nil, nil, status, err
+	}
+	hashes, cb, root, parseErr := parseBlockBinary(data)
+	return hashes, cb, root, status, parseErr
+}
+
+// fetchBlockBytes reads GET <baseURL>/block/<blockHash>, capped at
+// maxBlockBytes, and returns the body with the HTTP status.
+func fetchBlockBytes(ctx context.Context, baseURL, blockHash string, maxBlockBytes int64) ([]byte, int, error) {
 	url := fmt.Sprintf("%s/block/%s", baseURL, blockHash)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return nil, 0, err
 	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return nil, nil, nil, resp.StatusCode, fmt.Errorf("GET %s: status %d (body: %s)", url, resp.StatusCode, string(body))
+		return nil, resp.StatusCode, fmt.Errorf("GET %s: status %d (body: %s)", url, resp.StatusCode, string(body))
 	}
 
 	// Reject advertised oversize responses without reading any of the body.
@@ -272,7 +283,7 @@ func fetchBlockBinary(ctx context.Context, baseURL, blockHash string, maxBlockBy
 	// chunked encoding; in that case we fall through to the LimitReader
 	// check below, which still bounds memory.
 	if resp.ContentLength >= 0 && resp.ContentLength > maxBlockBytes {
-		return nil, nil, nil, resp.StatusCode, fmt.Errorf("GET %s: Content-Length %d exceeds cap of %d bytes", url, resp.ContentLength, maxBlockBytes)
+		return nil, resp.StatusCode, fmt.Errorf("GET %s: Content-Length %d exceeds cap of %d bytes", url, resp.ContentLength, maxBlockBytes)
 	}
 
 	// Read entire response into memory so we can use NewTransactionFromStream.
@@ -280,14 +291,22 @@ func fetchBlockBinary(ctx context.Context, baseURL, blockHash string, maxBlockBy
 	// accepted but anything larger is detected and rejected.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBlockBytes+1))
 	if err != nil {
-		return nil, nil, nil, resp.StatusCode, fmt.Errorf("failed to read response body: %w", err)
+		return nil, resp.StatusCode, fmt.Errorf("failed to read response body: %w", err)
 	}
 	if int64(len(data)) > maxBlockBytes {
-		return nil, nil, nil, resp.StatusCode, fmt.Errorf("GET %s: response body exceeds %d bytes", url, maxBlockBytes)
+		return nil, resp.StatusCode, fmt.Errorf("GET %s: response body exceeds %d bytes", url, maxBlockBytes)
 	}
 
-	hashes, cb, root, parseErr := parseBlockBinary(data)
-	return hashes, cb, root, resp.StatusCode, parseErr
+	return data, resp.StatusCode, nil
+}
+
+// blockBinary is a parsed /block/<hash> response.
+type blockBinary struct {
+	subtreeHashes    []chainhash.Hash
+	coinbaseBUMP     []byte
+	headerMerkleRoot *chainhash.Hash
+	// coinbaseTxID is nil when the coinbase transaction did not parse.
+	coinbaseTxID *chainhash.Hash
 }
 
 // parseBlockBinary parses the binary block format:
@@ -298,13 +317,30 @@ func fetchBlockBinary(ctx context.Context, baseURL, blockHash string, maxBlockBy
 // The 80-byte header layout is: version (4) | prevBlockHash (32) |
 // merkleRoot (32) | time (4) | bits (4) | nonce (4).
 func parseBlockBinary(data []byte) ([]chainhash.Hash, []byte, *chainhash.Hash, error) {
+	b, err := parseBlockBinaryFull(data)
+	return b.subtreeHashes, b.coinbaseBUMP, b.headerMerkleRoot, err
+}
+
+// parseBlockBinaryFull is parseBlockBinary that also returns the coinbase
+// txid. Every error return keeps the zero blockBinary, and every best-effort
+// return after the subtree hashes keeps what was parsed so far, exactly as
+// parseBlockBinary documents.
+func parseBlockBinaryFull(data []byte) (blockBinary, error) {
+	hashes, cb, root, cbTx, err := parseBlockBinaryParts(data)
+	if err != nil {
+		return blockBinary{}, err
+	}
+	return blockBinary{subtreeHashes: hashes, coinbaseBUMP: cb, headerMerkleRoot: root, coinbaseTxID: cbTx}, nil
+}
+
+func parseBlockBinaryParts(data []byte) ([]chainhash.Hash, []byte, *chainhash.Hash, *chainhash.Hash, error) {
 	if len(data) < 80 {
-		return nil, nil, nil, fmt.Errorf("block data too short for header: %d bytes", len(data))
+		return nil, nil, nil, nil, fmt.Errorf("block data too short for header: %d bytes", len(data))
 	}
 
 	headerMerkleRoot, err := chainhash.NewHash(data[36:68])
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to parse header merkle root: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to parse header merkle root: %w", err)
 	}
 
 	r := bytes.NewReader(data[80:]) // skip block header
@@ -312,25 +348,25 @@ func parseBlockBinary(data []byte) ([]chainhash.Hash, []byte, *chainhash.Hash, e
 	// Read transaction count (varint)
 	var txCount util.VarInt
 	if _, rErr := txCount.ReadFrom(r); rErr != nil {
-		return nil, nil, nil, fmt.Errorf("failed to read transaction count: %w", rErr)
+		return nil, nil, nil, nil, fmt.Errorf("failed to read transaction count: %w", rErr)
 	}
 	if uint64(txCount) > maxTxCount {
-		return nil, nil, nil, fmt.Errorf("tx count %d exceeds maximum of %d", uint64(txCount), maxTxCount)
+		return nil, nil, nil, nil, fmt.Errorf("tx count %d exceeds maximum of %d", uint64(txCount), maxTxCount)
 	}
 
 	// Read size in bytes (varint)
 	var sizeBytes util.VarInt
 	if _, rErr := sizeBytes.ReadFrom(r); rErr != nil {
-		return nil, nil, nil, fmt.Errorf("failed to read size in bytes: %w", rErr)
+		return nil, nil, nil, nil, fmt.Errorf("failed to read size in bytes: %w", rErr)
 	}
 	if uint64(sizeBytes) > maxBlockSizeBytes {
-		return nil, nil, nil, fmt.Errorf("block size %d exceeds maximum of %d", uint64(sizeBytes), maxBlockSizeBytes)
+		return nil, nil, nil, nil, fmt.Errorf("block size %d exceeds maximum of %d", uint64(sizeBytes), maxBlockSizeBytes)
 	}
 
 	// Read subtree count (varint)
 	var subtreeCount util.VarInt
 	if _, rErr := subtreeCount.ReadFrom(r); rErr != nil {
-		return nil, nil, nil, fmt.Errorf("failed to read subtree count: %w", rErr)
+		return nil, nil, nil, nil, fmt.Errorf("failed to read subtree count: %w", rErr)
 	}
 
 	// Reject implausible subtree counts before allocating. A hostile or
@@ -340,10 +376,10 @@ func parseBlockBinary(data []byte) ([]chainhash.Hash, []byte, *chainhash.Hash, e
 	// rejected so we never allocate space we are guaranteed never to fill.
 	// See finding F-008.
 	if uint64(subtreeCount) > maxSubtreeCount {
-		return nil, nil, nil, fmt.Errorf("subtree count %d exceeds maximum of %d", uint64(subtreeCount), maxSubtreeCount)
+		return nil, nil, nil, nil, fmt.Errorf("subtree count %d exceeds maximum of %d", uint64(subtreeCount), maxSubtreeCount)
 	}
 	if uint64(subtreeCount) > uint64(r.Len()/32) { //nolint:gosec // bytes.Reader.Len() is always non-negative (remaining unread bytes)
-		return nil, nil, nil, fmt.Errorf("subtree count %d exceeds remaining body capacity (%d bytes for %d-byte hashes)", uint64(subtreeCount), r.Len(), 32)
+		return nil, nil, nil, nil, fmt.Errorf("subtree count %d exceeds remaining body capacity (%d bytes for %d-byte hashes)", uint64(subtreeCount), r.Len(), 32)
 	}
 
 	// Read subtree hashes (32 bytes each)
@@ -351,39 +387,40 @@ func parseBlockBinary(data []byte) ([]chainhash.Hash, []byte, *chainhash.Hash, e
 	hashBuf := make([]byte, 32)
 	for i := uint64(0); i < uint64(subtreeCount); i++ {
 		if _, rErr := io.ReadFull(r, hashBuf); rErr != nil {
-			return nil, nil, nil, fmt.Errorf("failed to read subtree hash %d: %w", i, rErr)
+			return nil, nil, nil, nil, fmt.Errorf("failed to read subtree hash %d: %w", i, rErr)
 		}
 		hash, hErr := chainhash.NewHash(hashBuf)
 		if hErr != nil {
-			return nil, nil, nil, fmt.Errorf("failed to create hash: %w", hErr)
+			return nil, nil, nil, nil, fmt.Errorf("failed to create hash: %w", hErr)
 		}
 		hashes = append(hashes, *hash)
 	}
 
 	// Parse coinbase transaction (variable length) to skip past it
 	remaining := data[len(data)-r.Len():]
-	_, txBytesUsed, err := transaction.NewTransactionFromStream(remaining)
+	cbTx, txBytesUsed, err := transaction.NewTransactionFromStream(remaining)
 	if err != nil {
 		// Coinbase tx parsing failed — return subtree hashes without coinbase BUMP
-		return hashes, nil, headerMerkleRoot, nil
+		return hashes, nil, headerMerkleRoot, nil, nil
 	}
+	cbTxID := cbTx.TxID()
 
 	r = bytes.NewReader(remaining[txBytesUsed:])
 
 	// Read block height (varint)
 	var blockHeight util.VarInt
 	if _, err := blockHeight.ReadFrom(r); err != nil {
-		return hashes, nil, headerMerkleRoot, nil
+		return hashes, nil, headerMerkleRoot, cbTxID, nil
 	}
 
 	// Read coinbase BUMP length (varint)
 	var cbBUMPLen util.VarInt
 	if _, err := cbBUMPLen.ReadFrom(r); err != nil {
-		return hashes, nil, headerMerkleRoot, nil
+		return hashes, nil, headerMerkleRoot, cbTxID, nil
 	}
 
 	if uint64(cbBUMPLen) == 0 {
-		return hashes, nil, headerMerkleRoot, nil
+		return hashes, nil, headerMerkleRoot, cbTxID, nil
 	}
 
 	// Reject coinbase BUMP lengths that cannot physically fit in the
@@ -395,14 +432,14 @@ func parseBlockBinary(data []byte) ([]chainhash.Hash, []byte, *chainhash.Hash, e
 	// best-effort posture of the coinbase-tail parsing below the subtree
 	// hashes. See finding F-008.
 	if uint64(cbBUMPLen) > uint64(r.Len()) { //nolint:gosec // bytes.Reader.Len() is always non-negative (remaining unread bytes)
-		return hashes, nil, headerMerkleRoot, nil
+		return hashes, nil, headerMerkleRoot, cbTxID, nil
 	}
 
 	// Read coinbase BUMP data
 	coinbaseBUMP := make([]byte, uint64(cbBUMPLen))
 	if _, err := io.ReadFull(r, coinbaseBUMP); err != nil {
-		return hashes, nil, headerMerkleRoot, nil
+		return hashes, nil, headerMerkleRoot, cbTxID, nil
 	}
 
-	return hashes, coinbaseBUMP, headerMerkleRoot, nil
+	return hashes, coinbaseBUMP, headerMerkleRoot, cbTxID, nil
 }
