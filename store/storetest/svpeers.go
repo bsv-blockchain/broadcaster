@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -19,9 +20,13 @@ type SVPeerBackend interface {
 
 // RunSVPeerSuite asserts the sv_peers contract the svnode tracker and relay
 // pool rely on: every field round-trips (timestamps at millisecond
-// precision, zero times stay zero), upsert is a full replace, list filters
-// by network, delete removes only the named rows and ignores unknown ones,
-// and invalid rows are refused with store.ErrInvalidSVPeer.
+// precision and zero times stay zero; edge-value numerics; a non-ASCII user
+// agent), upsert is a full replace — optional fields clear to their zero
+// value rather than merging with the previous row — list filters by
+// network, delete removes only the named rows, ignores unknown ones and
+// tolerates a nil list, and invalid rows (a malformed addr, a services
+// value overflowing storable range) are refused with store.ErrInvalidSVPeer
+// and never show up in a later list.
 //
 // Networks and addresses are unique per run so the suite can share a live
 // database with other runs.
@@ -39,7 +44,7 @@ func RunSVPeerSuite(t *testing.T, newBackend func(t *testing.T) SVPeerBackend) {
 
 	full := store.SVPeer{
 		Addr: addr(1), Network: network, Source: store.SVPeerSourceGossip, State: store.SVPeerStateReachable,
-		UserAgent: "/Bitcoin SV:1.1.0/", ProtocolVersion: 70016, Services: 0x25, StartHeight: 900000,
+		UserAgent: "/Bitcoin SV:1.1.0/ü/", ProtocolVersion: math.MaxUint32, Services: math.MaxInt64, StartHeight: -1,
 		FirstSeen: now.Add(-time.Hour), LastAttempt: now, LastSuccess: now, NextAttemptAt: now.Add(30 * time.Minute),
 		HandshakeLatencyMs: 42,
 	}
@@ -57,34 +62,65 @@ func RunSVPeerSuite(t *testing.T, newBackend func(t *testing.T) SVPeerBackend) {
 	if len(got) != 2 {
 		t.Fatalf("list %s returned %d rows, want 2: %+v", network, len(got), got)
 	}
-	assertSVPeerEqual(t, got[full.Addr], full)
-	assertSVPeerEqual(t, got[minimal.Addr], minimal)
+	requireSVPeer(t, got, full)
+	requireSVPeer(t, got, minimal)
 
-	// Upsert is a full replace: cleared fields must come back cleared.
-	full.State = store.SVPeerStateUnreachable
-	full.ConsecutiveFailures = 3
-	full.UserAgent = ""
-	full.LastSuccess = time.Time{}
-	if err := b.UpsertSVPeer(ctx, full); err != nil {
+	// Upsert is a full replace. Build the replacement from minimal — every
+	// optional field at its zero value — rather than by mutating full, so a
+	// backend that merges fields instead of overwriting the whole row fails
+	// this assertion. Later assertions use repl, not full: full's row no
+	// longer exists once this upsert lands.
+	repl := minimal
+	repl.Addr = full.Addr
+	repl.State = store.SVPeerStateUnreachable
+	repl.ConsecutiveFailures = 3
+	if err := b.UpsertSVPeer(ctx, repl); err != nil {
 		t.Fatalf("replace: %v", err)
 	}
-	assertSVPeerEqual(t, listByAddr(t, b, network)[full.Addr], full)
+	requireSVPeer(t, listByAddr(t, b, network), repl)
 
 	if err := b.DeleteSVPeers(ctx, []string{minimal.Addr, "10.255.255.255:1"}); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	got = listByAddr(t, b, network)
 	if _, ok := got[minimal.Addr]; ok || len(got) != 1 {
-		t.Fatalf("after delete got %+v, want only %s", got, full.Addr)
+		t.Fatalf("after delete got %+v, want only %s", got, repl.Addr)
 	}
 
-	if o := listByAddr(t, b, other); len(o) != 1 || o[elsewhere.Addr].Addr == "" {
+	o := listByAddr(t, b, other)
+	if _, ok := o[elsewhere.Addr]; !ok {
+		t.Fatalf("row %s missing from %+v", elsewhere.Addr, o)
+	}
+	if len(o) != 1 {
 		t.Fatalf("list %s = %+v, want only %s", other, o, elsewhere.Addr)
 	}
 
 	bad := store.SVPeer{Addr: "no-port", Network: network, Source: store.SVPeerSourceSeed, State: store.SVPeerStateUnverified}
 	if err := b.UpsertSVPeer(ctx, bad); !errors.Is(err, store.ErrInvalidSVPeer) {
 		t.Fatalf("invalid upsert error = %v, want ErrInvalidSVPeer", err)
+	}
+
+	// A services value that overflows the signed-storage backends' range is
+	// refused the same way, even with an otherwise well-formed addr. Held in
+	// a uint64 var (not a bare Services: math.MaxInt64+1 literal) so the
+	// overflow is a runtime uint64 value, not untyped-constant arithmetic.
+	var overflowServices uint64 = math.MaxInt64 + 1
+	bad2 := store.SVPeer{Addr: addr(4), Network: network, Source: store.SVPeerSourceSeed, State: store.SVPeerStateUnverified, Services: overflowServices}
+	t.Cleanup(func() { _ = b.DeleteSVPeers(context.Background(), []string{bad2.Addr}) })
+	if err := b.UpsertSVPeer(ctx, bad2); !errors.Is(err, store.ErrInvalidSVPeer) {
+		t.Fatalf("invalid upsert (services overflow) error = %v, want ErrInvalidSVPeer", err)
+	}
+
+	final := listByAddr(t, b, network)
+	if _, ok := final[bad.Addr]; ok {
+		t.Fatalf("invalid row %s was listed: %+v", bad.Addr, final[bad.Addr])
+	}
+	if _, ok := final[bad2.Addr]; ok {
+		t.Fatalf("invalid row %s was listed: %+v", bad2.Addr, final[bad2.Addr])
+	}
+
+	if err := b.DeleteSVPeers(ctx, nil); err != nil {
+		t.Fatalf("delete nil = %v, want nil", err)
 	}
 }
 
@@ -99,6 +135,19 @@ func listByAddr(t *testing.T, b SVPeerBackend, network string) map[string]store.
 		out[r.Addr] = r
 	}
 	return out
+}
+
+// requireSVPeer asserts want.Addr is present in got before comparing fields.
+// Without this, a missing row compares against the zero-value SVPeer{} and
+// fails with a confusing field-by-field mismatch instead of a clear
+// "missing" error.
+func requireSVPeer(t *testing.T, got map[string]store.SVPeer, want store.SVPeer) {
+	t.Helper()
+	row, ok := got[want.Addr]
+	if !ok {
+		t.Fatalf("row %s missing from %+v", want.Addr, got)
+	}
+	assertSVPeerEqual(t, row, want)
 }
 
 func assertSVPeerEqual(t *testing.T, got, want store.SVPeer) {
