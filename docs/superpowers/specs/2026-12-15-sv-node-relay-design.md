@@ -135,8 +135,11 @@ some probing; no leader election.
   spread across /16 subnets. Replace dropped peers within seconds; every
   10 minutes rotate out the peer with the most rejects (if any). Reload
   candidates from `sv_peers` every minute.
-- **Announce:** batch `inv` (≤ 50 000 entries per message). The legacy peer's
-  known-inventory set prevents re-announcing a txid to the same peer.
+- **Announce:** batch `inv` (≤ 50 000 entries per message), sent directly
+  rather than through the legacy peer's trickle queue so at most one batch per
+  peer is buffered (a slow peer's backlog is dropped and counted). A reaper
+  rebroadcast may re-announce a txid to a peer that has it; SV nodes ignore
+  such invs.
 - **Fee filter:** honour each peer's `feefilter`; txs below it are not
   announced to that peer.
 - **Serve:** answer `getdata` from the TTL cache (`relay.cache_ttl` 2 m,
