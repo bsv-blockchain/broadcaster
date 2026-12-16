@@ -53,6 +53,10 @@ type RelayPool struct {
 	// propagation pod, so the queue shares the cache's byte budget
 	// (CacheMaxBytes) rather than growing a config key of its own.
 	queuedBytes atomic.Int64
+	// nconns mirrors len(conns), updated under mu wherever conns changes, so
+	// Relay and announce can skip a batch with nobody to announce it to
+	// without taking mu.
+	nconns atomic.Int64
 	// rnd is only used under mu.
 	rnd *rand.Rand
 
@@ -126,15 +130,21 @@ func newRelayPool(cfg config.SVNodesConfig, network string, params *chaincfg.Par
 func (r *RelayPool) Name() string { return "sv-relay" }
 
 // Relay queues the raw bytes of Teranode-accepted txs for announcement. It
-// never blocks: a full queue, a batch that would take the queued bytes past
-// CacheMaxBytes, or a stopped pool drops the batch. The slices are retained
-// until announced, so callers must not reuse them.
+// never blocks. A stopped pool drops the batch (outcome stopped), as does a
+// pool with no live connection (dropped_no_peers: converting and caching
+// txs nobody will ask for only costs memory), a full queue or a batch that
+// would take the queued bytes past CacheMaxBytes (dropped_queue). The slices
+// are retained until announced, so callers must not reuse them.
 func (r *RelayPool) Relay(rawTxs [][]byte) {
-	drop := func() { metrics.SVRelayTxsTotal.WithLabelValues("dropped_queue").Add(float64(len(rawTxs))) }
 	if r.isStopped() {
-		drop()
+		metrics.SVRelayTxsTotal.WithLabelValues("stopped").Add(float64(len(rawTxs)))
 		return
 	}
+	if r.nconns.Load() == 0 {
+		metrics.SVRelayTxsTotal.WithLabelValues("dropped_no_peers").Add(float64(len(rawTxs)))
+		return
+	}
+	drop := func() { metrics.SVRelayTxsTotal.WithLabelValues("dropped_queue").Add(float64(len(rawTxs))) }
 	n := batchBytes(rawTxs)
 	if r.queuedBytes.Add(n) > int64(r.cfg.Relay.CacheMaxBytes) {
 		r.queuedBytes.Add(-n)
@@ -234,6 +244,7 @@ func (r *RelayPool) shutdown() {
 			c.peer.DisconnectWithInfo("shutting down")
 		}
 		r.wg.Wait()
+		// Every watcher has run, so conns is empty and nconns is 0.
 		metrics.SVRelayConnected.Set(0)
 	})
 }
@@ -269,8 +280,14 @@ func (r *RelayPool) announceLoop(ctx context.Context) {
 }
 
 // announce converts a batch, caches it for getdata and queues invs to every
-// connection, in batch order so parents precede children.
+// connection, in batch order so parents precede children. Connections can
+// all drop while a batch waits in the queue, so it re-checks before doing
+// any work.
 func (r *RelayPool) announce(raws [][]byte) {
+	if r.nconns.Load() == 0 {
+		metrics.SVRelayTxsTotal.WithLabelValues("dropped_no_peers").Add(float64(len(raws)))
+		return
+	}
 	txs := make([]relayTx, 0, len(raws))
 	for _, raw := range raws {
 		rt, err := toRelayTx(raw)
@@ -480,7 +497,7 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 		c.dead = true
 		if r.conns[addr] == c {
 			delete(r.conns, addr)
-			metrics.SVRelayConnected.Set(float64(len(r.conns)))
+			r.connsChangedLocked()
 		}
 		r.coolDownLocked(addr, relayCooldown)
 		r.mu.Unlock()
@@ -520,7 +537,7 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 		return
 	}
 	r.conns[addr] = c
-	metrics.SVRelayConnected.Set(float64(len(r.conns)))
+	r.connsChangedLocked()
 	r.mu.Unlock()
 	r.logger.Debug("sv relay connected", zap.String("peer", addr), zap.String("user_agent", p.UserAgent()))
 
@@ -589,6 +606,13 @@ func (r *RelayPool) rotate() {
 	}
 	r.coolDown(worst.addr, rotationCooldown)
 	worst.peer.DisconnectWithInfo("rotated out for rejects")
+}
+
+// connsChangedLocked publishes len(conns) to nconns and the connected
+// gauge. Call it under mu after every change to conns.
+func (r *RelayPool) connsChangedLocked() {
+	r.nconns.Store(int64(len(r.conns)))
+	metrics.SVRelayConnected.Set(float64(len(r.conns)))
 }
 
 // coolDown keeps addr out of selection until now+d. The later deadline

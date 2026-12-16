@@ -1494,13 +1494,16 @@ var SVRelayConnected = promauto.NewGauge(prometheus.GaugeOpts{
 })
 
 // SVRelayTxsTotal counts relay events per transaction: announced (per peer),
-// served (getdata answered, per peer), notfound, dropped_queue,
-// dropped_peer_queue, convert_error, below_feefilter and too_large_for_cache
-// (bigger than the whole getdata cache, so never announced).
+// served (getdata answered, per peer), notfound, dropped_queue (relay queue
+// full or over its byte budget), dropped_no_peers (no live SV connection, so
+// not queued, converted or cached), stopped (pool shutting down, as on every
+// rollout), dropped_peer_queue, convert_error, below_feefilter and
+// too_large_for_cache (bigger than the whole getdata cache, so never
+// announced).
 var SVRelayTxsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "bsv_broadcaster_sv_relay_txs_total",
 	Help: "SV relay transaction events by outcome.",
-}, []string{labelOutcome}) // announced, served, notfound, dropped_queue, dropped_peer_queue, convert_error, below_feefilter, too_large_for_cache
+}, []string{labelOutcome}) // announced, served, notfound, dropped_queue, dropped_no_peers, stopped, dropped_peer_queue, convert_error, below_feefilter, too_large_for_cache
 
 // SVRelayRejectsTotal counts reject messages from SV peers by reject code.
 // Informational only: SV rejects never change a transaction's status.

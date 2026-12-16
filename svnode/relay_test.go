@@ -9,11 +9,17 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	sdktx "github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap"
 
 	"github.com/bsv-blockchain/broadcaster/config"
+	"github.com/bsv-blockchain/broadcaster/metrics"
 	"github.com/bsv-blockchain/broadcaster/store"
 )
+
+func relayOutcome(outcome string) float64 {
+	return testutil.ToFloat64(metrics.SVRelayTxsTotal.WithLabelValues(outcome))
+}
 
 func startTestPool(t *testing.T, node *fakeNode, opts ...func(*config.SVNodesConfig)) *RelayPool {
 	t.Helper()
@@ -119,6 +125,7 @@ func TestRelayPool_SkipsTxTooLargeForCache(t *testing.T) {
 func TestRelayPool_QueueBoundedByBytes(t *testing.T) {
 	cfg := config.SVNodesConfig{Relay: config.SVRelayConfig{Peers: 0, QueueSize: 100, CacheTTLSeconds: 60, CacheMaxBytes: 250}}
 	r := newRelayPool(cfg, "regtest", testParams, zap.NewNop(), newMemPeerStore())
+	r.nconns.Store(1) // pretend a peer is connected, or Relay drops up front
 	r.Relay([][]byte{make([]byte, 100)})
 	r.Relay([][]byte{make([]byte, 100)})
 	r.Relay([][]byte{make([]byte, 100)}) // would reach 300 > 250: dropped
@@ -137,14 +144,74 @@ func TestRelayPool_QueueBoundedByBytes(t *testing.T) {
 	<-done
 }
 
+// TestRelayPool_RelayAfterStopDrops: a stopped pool drops and counts the
+// batch as "stopped", not "dropped_queue", so rollouts don't trip the
+// queue-drop alert.
 func TestRelayPool_RelayAfterStopDrops(t *testing.T) {
 	cfg := config.SVNodesConfig{Relay: config.SVRelayConfig{Peers: 0, QueueSize: 10, CacheTTLSeconds: 60, CacheMaxBytes: 1024}}
 	r := newRelayPool(cfg, "regtest", testParams, zap.NewNop(), newMemPeerStore())
+	r.nconns.Store(1)
 	_ = r.Stop()
-	r.Relay([][]byte{{0x01}})
+	stopped, queueDrops := relayOutcome("stopped"), relayOutcome("dropped_queue")
+	r.Relay([][]byte{{0x01}, {0x02}})
 	if len(r.queue) != 0 || r.queuedBytes.Load() != 0 {
 		t.Fatal("Relay queued a batch after Stop")
 	}
+	if got := relayOutcome("stopped") - stopped; got != 2 {
+		t.Fatalf("stopped += %v, want 2", got)
+	}
+	if got := relayOutcome("dropped_queue") - queueDrops; got != 0 {
+		t.Fatalf("dropped_queue += %v, want 0", got)
+	}
+}
+
+// TestRelayPool_RelayWithoutPeersDrops: with no live connection there is
+// nobody to announce to, so Relay must not queue (and so convert and cache)
+// the batch.
+func TestRelayPool_RelayWithoutPeersDrops(t *testing.T) {
+	cfg := config.SVNodesConfig{Relay: config.SVRelayConfig{Peers: 1, QueueSize: 10, CacheTTLSeconds: 60, CacheMaxBytes: 1024}}
+	r := newRelayPool(cfg, "regtest", testParams, zap.NewNop(), newMemPeerStore())
+	before := relayOutcome("dropped_no_peers")
+	r.Relay([][]byte{{0x01}, {0x02}, {0x03}})
+	if len(r.queue) != 0 || r.queuedBytes.Load() != 0 {
+		t.Fatal("Relay queued a batch with no connections")
+	}
+	if got := relayOutcome("dropped_no_peers") - before; got != 3 {
+		t.Fatalf("dropped_no_peers += %v, want 3", got)
+	}
+}
+
+// TestRelayPool_AnnounceWithoutPeersSkipsCache: connections can all drop
+// while a batch is queued; announce must then neither convert nor cache it.
+func TestRelayPool_AnnounceWithoutPeersSkipsCache(t *testing.T) {
+	cfg := config.SVNodesConfig{Relay: config.SVRelayConfig{Peers: 1, QueueSize: 10, CacheTTLSeconds: 60, CacheMaxBytes: 1 << 20}}
+	r := newRelayPool(cfg, "regtest", testParams, zap.NewNop(), newMemPeerStore())
+	tx := sampleTx(t)
+	before := relayOutcome("dropped_no_peers")
+	r.announce([][]byte{efBytes(t, tx)})
+	r.cache.mu.Lock()
+	cached := len(r.cache.items)
+	r.cache.mu.Unlock()
+	if cached != 0 {
+		t.Fatal("announce cached a tx with no connections")
+	}
+	if got := relayOutcome("dropped_no_peers") - before; got != 1 {
+		t.Fatalf("dropped_no_peers += %v, want 1", got)
+	}
+}
+
+// TestRelayPool_ConnCountTracksConns: the atomic count follows the conns map
+// as peers connect and drop.
+func TestRelayPool_ConnCountTracksConns(t *testing.T) {
+	node := startFakeNode(t)
+	r := startTestPool(t, node)
+	if got := r.nconns.Load(); got != 1 {
+		t.Fatalf("nconns = %d with one connection", got)
+	}
+	for _, c := range r.snapshotConns() {
+		c.peer.DisconnectWithInfo("test")
+	}
+	eventually(t, "count back to zero", func() bool { return r.nconns.Load() == 0 })
 }
 
 // TestRelayPool_RotatesOutRejectingPeer: a peer that rejects what we relay
@@ -217,6 +284,7 @@ func TestRelayPool_HangupFailsFast(t *testing.T) {
 func TestRelayPool_RelayNeverBlocks(t *testing.T) {
 	cfg := config.SVNodesConfig{Relay: config.SVRelayConfig{Peers: 0, QueueSize: 1, CacheTTLSeconds: 60, CacheMaxBytes: 1024}}
 	r := newRelayPool(cfg, "regtest", testParams, zap.NewNop(), newMemPeerStore())
+	r.nconns.Store(1) // reach the queue rather than the no-peers drop
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 100; i++ {
