@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/bsv-blockchain/broadcaster/config"
+	"github.com/bsv-blockchain/broadcaster/logfields"
 	"github.com/bsv-blockchain/broadcaster/metrics"
 	"github.com/bsv-blockchain/broadcaster/services"
 	"github.com/bsv-blockchain/broadcaster/store"
@@ -453,7 +454,7 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 		OnReject: func(_ *peer.Peer, m *wire.MsgReject) {
 			c.rejects.Add(1)
 			metrics.SVRelayRejectsTotal.WithLabelValues(m.Code.String()).Inc()
-			r.logger.Debug("sv peer rejected tx", zap.String("peer", addr), zap.String("txid", m.Hash.String()), zap.String("reason", m.Reason))
+			r.logger.Debug("sv peer rejected tx", zap.String("peer", addr), logfields.TxID(m.Hash.String()), zap.String("reason", m.Reason))
 		},
 	}
 	p, err := peer.NewOutboundPeer(r.ulog, r.settings, peerConfig(r.params, listeners, r.allowSelfConnect), addr)
