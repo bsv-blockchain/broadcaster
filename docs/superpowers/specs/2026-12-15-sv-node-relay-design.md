@@ -64,7 +64,8 @@ Owns outbound relay connections.
 - Holds `sv_nodes.relay.peers` (default 8) persistent `peer.Peer`
   connections chosen from `reachable` rows in `sv_peers`.
 - `Relay(txs)` is non-blocking: it enqueues the batch onto a bounded channel
-  (`relay.queue_size` batches, default 1000); when full the batch is dropped
+  (`relay.queue_size` batches, default 1000, and at most
+  `relay.cache_max_bytes` of queued raw bytes); when full the batch is dropped
   and counted as `sv_relay_txs_total{outcome="dropped_queue"}`.
 - Puts each tx's standard serialization into a per-pod TTL cache keyed by
   txid and queues `inv` to each connected peer.
@@ -139,8 +140,9 @@ some probing; no leader election.
 - **Fee filter:** honour each peer's `feefilter`; txs below it are not
   announced to that peer.
 - **Serve:** answer `getdata` from the TTL cache (`relay.cache_ttl` 2 m,
-  `relay.cache_max_bytes` 64 MiB, oldest evicted first). Never serve a tx we
-  did not announce.
+  `relay.cache_max_bytes` 64 MiB, oldest evicted first). Only txs this pod
+  queued for relay are ever served; anything else gets `notfound`. A tx larger
+  than the cache is not announced.
 - **Feedback:** `reject` → debug log (txid, peer, reason) +
   `sv_relay_rejects_total{reason}`; also feeds rotation. Each served `tx` →
   `sv_relay_txs_total{outcome="served"}` (the best available signal that an
@@ -202,7 +204,7 @@ Readiness never depends on SV state.
 |---|---|
 | DNS seed resolution fails | Retry bootstrap after 1 min while the table has nothing usable, else hourly; keep probing known peers |
 | No reachable SV peers | Pool idles; gauge 0; warn log rate-limited to one a minute; propagation unaffected |
-| Peer disconnects / misbehaves | Replace; count the failure against its row |
+| Peer disconnects / misbehaves | Replace it and cool the address down (5 min; 30 min when rotated out for rejects) |
 | Relay queue full | Drop; `sv_relay_txs_total{outcome="dropped_queue"}` |
 | EF → standard conversion fails | Skip that tx; `sv_relay_txs_total{outcome="convert_error"}`; Teranode status unaffected |
 | `p2p-client` not deployed | `sv_peers` empty → pool connects to `static_peers` directly, warns once |
