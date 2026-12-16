@@ -408,7 +408,12 @@ func setMinedAndPublish(
 	// block from the watchdog's stale scan; on the reconciler's paths the
 	// orphan must stay queued rather than be reverted or stamped. The
 	// returned count is the rows that landed AND were fanned out.
-	prevs, mined, err := st.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids)
+	//
+	// onlyChanged also goes to the store, which then leaves rows already
+	// MINED on this block untouched: re-stamping them without an event would
+	// move them past SSE clients' Last-Event-ID and replay the block on the
+	// next reconnect.
+	prevs, mined, err := st.SetMinedByTxIDs(ctx, blockHash, blockHeight, txids, onlyChanged)
 	if err != nil {
 		logger.Error(
 			"failed to set mined status; publishing the rows that were anchored before the failure",
@@ -421,7 +426,9 @@ func setMinedAndPublish(
 		}
 	}
 	// onlyChanged: keep only actual anchor transitions. prevs and mined are
-	// parallel slices per the SetMinedByTxIDs contract.
+	// parallel slices per the SetMinedByTxIDs contract. The store already
+	// skipped rows MINED here at this height; this drops the ones it rewrote
+	// to repair the height.
 	if onlyChanged {
 		filteredPrevs := prevs[:0]
 		filteredMined := mined[:0]

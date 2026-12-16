@@ -56,7 +56,7 @@ func mineBlock(t *testing.T, st *pebble.Store, insertBump bool) synthblock.Block
 			t.Fatalf("seed row %s: %v", txid, sErr)
 		}
 	}
-	if _, _, mErr := st.SetMinedByTxIDs(ctx, e2eBlockHash, e2eHeight, blk.Txids); mErr != nil {
+	if _, _, mErr := st.SetMinedByTxIDs(ctx, e2eBlockHash, e2eHeight, blk.Txids, false); mErr != nil {
 		t.Fatalf("SetMinedByTxIDs: %v", mErr)
 	}
 	if insertBump {

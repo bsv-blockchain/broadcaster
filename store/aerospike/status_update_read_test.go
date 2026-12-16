@@ -86,11 +86,75 @@ func TestMinedWritePrevOmitsRawTx(t *testing.T) {
 		"status": "SEEN_ON_NETWORK",
 		"raw_tx": []byte{0x01, 0x02},
 	}}
-	_, prev, ok := minedWrite(rec, "txid", "hash", 10, time.Now())
+	_, prev, ok := minedWrite(rec, "txid", "hash", 10, time.Now(), false)
 	if !ok || prev == nil {
 		t.Fatalf("minedWrite ok=%v prev=%v", ok, prev)
 	}
 	if len(prev.RawTx) != 0 {
 		t.Fatalf("prev carries raw_tx %x", prev.RawTx)
+	}
+}
+
+// With onlyChanged, a row already MINED on the same block is left alone, so a
+// redelivered BLOCK_PROCESSED does not re-stamp its timestamp (and replay the
+// block to SSE clients). Any other row is still written.
+func TestMinedWrite_OnlyChanged(t *testing.T) {
+	const (
+		hash   = "blockhash"
+		height = uint64(10)
+	)
+	tests := []struct {
+		name        string
+		bins        aero.BinMap
+		onlyChanged bool
+		wantOK      bool
+	}{
+		{
+			name:        "same block skipped",
+			bins:        aero.BinMap{binStatus: "MINED", binBlockHash: hash, binBlockHeight: 10},
+			onlyChanged: true,
+			wantOK:      false,
+		},
+		{
+			name:        "same block re-stamped without onlyChanged",
+			bins:        aero.BinMap{binStatus: "MINED", binBlockHash: hash, binBlockHeight: 10},
+			onlyChanged: false,
+			wantOK:      true,
+		},
+		{
+			name:        "same hash different height repaired",
+			bins:        aero.BinMap{binStatus: "MINED", binBlockHash: hash, binBlockHeight: 9},
+			onlyChanged: true,
+			wantOK:      true,
+		},
+		{
+			name:        "different hash re-anchored",
+			bins:        aero.BinMap{binStatus: "MINED", binBlockHash: "otherhash", binBlockHeight: 10},
+			onlyChanged: true,
+			wantOK:      true,
+		},
+		{
+			name:        "rejected on same block re-mined",
+			bins:        aero.BinMap{binStatus: "REJECTED", binBlockHash: hash, binBlockHeight: 10},
+			onlyChanged: true,
+			wantOK:      true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ops, prev, ok := minedWrite(&aero.Record{Bins: tt.bins}, "txid", hash, height, time.Now(), tt.onlyChanged)
+			if ok != tt.wantOK {
+				t.Fatalf("minedWrite ok = %v, want %v", ok, tt.wantOK)
+			}
+			if !ok {
+				if len(ops) != 0 || prev != nil {
+					t.Fatalf("skipped write returned ops=%d prev=%v", len(ops), prev)
+				}
+				return
+			}
+			if len(ops) == 0 || prev == nil {
+				t.Fatalf("applied write returned ops=%d prev=%v", len(ops), prev)
+			}
+		})
 	}
 }

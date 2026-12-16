@@ -682,7 +682,22 @@ type Store interface {
 	// slice exists so callers can observe the
 	// bsv_broadcaster_status_transition_age_seconds{from=*,to=MINED} metric without an
 	// extra round-trip.
-	SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string) (prevs, mined []*models.TransactionStatus, err error)
+	//
+	// onlyChanged leaves rows already MINED against this blockHash at this
+	// blockHeight untouched — timestamp and indexes included — and reports
+	// them in neither slice. Callers pass it when they will not publish those
+	// rows again (a redelivered BLOCK_PROCESSED for a finalized block): a
+	// timestamp moved without an event puts the rows past the Last-Event-ID of
+	// an SSE client that already has them, and its next reconnect replays
+	// them. Without it such rows are re-stamped, which a republish needs so
+	// the event id and the rows come from one mined time. The check reads the
+	// row as stored, not the caller's view: a row that a retry give-up turned
+	// REJECTED by then is written back to MINED. Pebble checks under its
+	// per-txid lock, Postgres in the UPDATE's WHERE and MongoDB in the
+	// findAndModify filter; Aerospike checks its pre-write snapshot, as it
+	// already does for IMMUTABLE rows, and keeps the generation CAS on the
+	// rows it writes.
+	SetMinedByTxIDs(ctx context.Context, blockHash string, blockHeight uint64, txids []string, onlyChanged bool) (prevs, mined []*models.TransactionStatus, err error)
 
 	// InsertSubmission creates a new submission record
 	InsertSubmission(ctx context.Context, sub *models.Submission) error
@@ -839,6 +854,20 @@ type Store interface {
 	// network. The GET /policy handler filters these by LastSeen and takes the
 	// minimum mining fee. Entries with an empty Network (legacy rows) are excluded.
 	ListPeerPolicies(ctx context.Context, network string) ([]PeerPolicy, error)
+
+	// UpsertSVPeer writes one tracked SV node, keyed by Addr, as a full
+	// replace. Written by the svnode crawler in p2p-client. Rows that fail
+	// SVPeer.Validate are refused with ErrInvalidSVPeer.
+	UpsertSVPeer(ctx context.Context, p SVPeer) error
+
+	// ListSVPeers returns every tracked SV node on the given network. Read by
+	// the crawler at startup, by each propagation pod's relay pool to choose
+	// peers, and by api-server /health for counts by state.
+	ListSVPeers(ctx context.Context, network string) ([]SVPeer, error)
+
+	// DeleteSVPeers removes the named rows; unknown addrs are ignored. Used by
+	// the crawler to prune long-unreachable peers.
+	DeleteSVPeers(ctx context.Context, addrs []string) error
 
 	// Close closes the database connection
 	Close() error

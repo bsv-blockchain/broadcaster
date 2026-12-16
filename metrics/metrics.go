@@ -30,6 +30,8 @@
 //   - kafka: produce/consume/DLQ counters, message size histogram.
 //   - p2p_client: node_status messages received, datahub URL discovery
 //     outcomes.
+//   - svnode: tracked SV nodes by state, crawler probe outcomes, relay pool
+//     connection count, relay tx events, relay reject codes.
 //
 // Most metrics live as package-level vars so any service can update them
 // without plumbing a registry through. Tests use the default registry.
@@ -1466,3 +1468,46 @@ var RetentionExtendFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "bsv_broadcaster_retention_extend_failures_total",
 	Help: "Resubmits whose transaction row could not be extended to the submitter's retention.",
 })
+
+// ---------------------------------------------------------------------------
+// svnode (SV node tracking in p2p-client, relay in propagation)
+// ---------------------------------------------------------------------------
+
+// SVPeers reports tracked SV nodes by crawl state, as last seen by the
+// tracker in p2p-client.
+var SVPeers = promauto.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bsv_broadcaster_sv_peers",
+	Help: "Tracked SV nodes by state (unverified, reachable, unreachable, incompatible).",
+}, []string{"state"})
+
+// SVCrawlerProbesTotal counts tracker probes by outcome: reachable,
+// incompatible or failed.
+var SVCrawlerProbesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "bsv_broadcaster_sv_crawler_probes_total",
+	Help: "SV node handshake probes by outcome.",
+}, []string{labelOutcome}) // reachable, incompatible, failed
+
+// SVRelayConnected reports this propagation pod's live SV relay connections.
+var SVRelayConnected = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "bsv_broadcaster_sv_relay_connected",
+	Help: "Outbound SV node relay connections held by this pod.",
+})
+
+// SVRelayTxsTotal counts relay events per transaction: announced (per peer),
+// served (getdata answered, per peer), notfound, dropped_queue (relay queue
+// full or over its byte budget), dropped_no_peers (no live SV connection, so
+// not queued, converted or cached), stopped (pool shutting down, as on every
+// rollout), dropped_peer_queue, convert_error, below_feefilter and
+// too_large_for_cache (bigger than the whole getdata cache, so never
+// announced).
+var SVRelayTxsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "bsv_broadcaster_sv_relay_txs_total",
+	Help: "SV relay transaction events by outcome.",
+}, []string{labelOutcome}) // announced, served, notfound, dropped_queue, dropped_no_peers, stopped, dropped_peer_queue, convert_error, below_feefilter, too_large_for_cache
+
+// SVRelayRejectsTotal counts reject messages from SV peers by reject code.
+// Informational only: SV rejects never change a transaction's status.
+var SVRelayRejectsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "bsv_broadcaster_sv_relay_rejects_total",
+	Help: "Reject messages received from SV relay peers, by reject code.",
+}, []string{"reason"})

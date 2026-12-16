@@ -27,6 +27,7 @@ const (
 	prefixLease      = "lease:"
 	prefixDatahub    = "dh:"
 	prefixPeerPolicy = "pp:"
+	prefixSVPeer     = "svp:"
 
 	prefixAPIKey        = "apikey:"
 	prefixIdxAPIKeyHash = "idx:apikey:hash:" //nolint:gosec // index-prefix string, not a credential
@@ -52,6 +53,9 @@ func datahubEndpointPrefix() []byte        { return []byte(prefixDatahub) }
 
 func peerPolicyKey(peerID string) []byte { return []byte(prefixPeerPolicy + peerID) }
 func peerPolicyPrefix() []byte           { return []byte(prefixPeerPolicy) }
+
+func svPeerKey(addr string) []byte { return []byte(prefixSVPeer + addr) }
+func svPeerPrefix() []byte         { return []byte(prefixSVPeer) }
 
 func apiKeyKey(id string) []byte       { return []byte(prefixAPIKey + id) }
 func apiKeyHashKey(hash string) []byte { return []byte(prefixIdxAPIKeyHash + hash) }
