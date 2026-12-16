@@ -751,12 +751,14 @@ func BuildServices(d *Deps) []services.Service {
 	if shouldRun("propagation") {
 		prop := propagation.New(cfg, d.Logger, d.Producer, d.Publisher, d.Store, d.Leaser, d.TeranodeClient, d.MerkleClient)
 		// SV relay rides alongside propagation: it announces what Teranode
-		// accepted.
+		// accepted. Services stop in slice order, so prop goes first: it
+		// stops feeding the pool before the pool stops (anything relayed
+		// after that counts as outcome "stopped").
+		svcs = append(svcs, prop)
 		if pool := buildSVRelay(d); pool != nil {
 			prop.SetRelayer(pool)
 			svcs = append(svcs, pool)
 		}
-		svcs = append(svcs, prop)
 	}
 	if shouldRun("api-server") || shouldRun("webhook") {
 		svcs = append(svcs, webhook.New(cfg.Webhook, cfg.Callback, d.Logger, d.Publisher, d.Store, d.Leaser))
