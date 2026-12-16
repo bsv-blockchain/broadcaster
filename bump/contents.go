@@ -53,7 +53,7 @@ func FetchVerifiedBlockTxIDs(ctx context.Context, datahubURLs []string, blockHas
 	if maxContentBytes <= 0 {
 		maxContentBytes = DefaultMaxBlockContentBytes
 	}
-	subtreeHashes, err := fetchVerifiedSubtreeList(ctx, datahubURLs, blockHash, headerMerkleRoot, logger)
+	subtreeHashes, subtree0, err := fetchVerifiedSubtreeList(ctx, datahubURLs, blockHash, headerMerkleRoot, maxContentBytes, logger)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrBlockContentsUnverifiable, blockHash, err)
 	}
@@ -61,9 +61,12 @@ func FetchVerifiedBlockTxIDs(ctx context.Context, datahubURLs []string, blockHas
 	txids := make(map[chainhash.Hash]struct{})
 	budget := maxContentBytes
 	for i := range subtreeHashes {
-		leaves, err := fetchVerifiedSubtree(ctx, datahubURLs, subtreeHashes[i], budget)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: subtree %d (%s): %w", ErrBlockContentsUnverifiable, blockHash, i, subtreeHashes[i], err)
+		leaves := subtree0
+		if i > 0 || leaves == nil {
+			leaves, err = fetchVerifiedSubtree(ctx, datahubURLs, subtreeHashes[i], budget)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s: subtree %d (%s): %w", ErrBlockContentsUnverifiable, blockHash, i, subtreeHashes[i], err)
+			}
 		}
 		budget -= int64(len(leaves)) * chainhash.HashSize
 		for _, h := range leaves {
@@ -82,53 +85,95 @@ func FetchVerifiedBlockTxIDs(ctx context.Context, datahubURLs []string, blockHas
 // subtree list folds to it (verifySubtreeList). A block with no subtrees
 // holds only its coinbase, which is proven by the coinbase txid being the
 // header root itself; it returns an empty list.
+//
+// A block served without a coinbase BUMP is proven from subtree 0's own
+// leaves instead (verifySubtreeListFromLeaves), which are then returned so
+// the caller does not read them twice; subtree0 is nil otherwise.
 func fetchVerifiedSubtreeList(ctx context.Context, datahubURLs []string, blockHash string,
-	headerMerkleRoot *chainhash.Hash, logger *zap.Logger,
-) ([]chainhash.Hash, error) {
+	headerMerkleRoot *chainhash.Hash, maxContentBytes int64, logger *zap.Logger,
+) (subtreeHashes, subtree0 []chainhash.Hash, err error) {
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 	if len(datahubURLs) == 0 {
-		return nil, errors.New("no DataHub URLs")
+		return nil, nil, errors.New("no DataHub URLs")
 	}
 	var urlErrors []string
 	for i, base := range datahubURLs {
-		hashes, err := func() ([]chainhash.Hash, error) {
+		hashes, leaves0, err := func() ([]chainhash.Hash, []chainhash.Hash, error) {
 			data, _, err := fetchBlockBytes(ctx, base, blockHash, DefaultMaxBlockBytes)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			b, err := parseBlockBinaryFull(data)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if b.headerMerkleRoot == nil || !b.headerMerkleRoot.IsEqual(headerMerkleRoot) {
-				return nil, fmt.Errorf("served merkle root %v, header has %s", b.headerMerkleRoot, headerMerkleRoot)
+				return nil, nil, fmt.Errorf("served merkle root %v, header has %s", b.headerMerkleRoot, headerMerkleRoot)
 			}
 			if len(b.subtreeHashes) == 0 {
 				if b.coinbaseTxID == nil || !b.coinbaseTxID.IsEqual(headerMerkleRoot) {
-					return nil, errors.New("block lists no subtrees and its coinbase is not the whole block")
+					return nil, nil, errors.New("block lists no subtrees and its coinbase is not the whole block")
 				}
-				return []chainhash.Hash{}, nil
+				return []chainhash.Hash{}, nil, nil
+			}
+			if len(b.coinbaseBUMP) == 0 {
+				leaves0, err := verifySubtreeListFromLeaves(ctx, datahubURLs, b, headerMerkleRoot, maxContentBytes)
+				if err != nil {
+					return nil, nil, err
+				}
+				return b.subtreeHashes, leaves0, nil
 			}
 			if err := coinbaseBUMPReconciles(b.coinbaseBUMP, headerMerkleRoot); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if err := verifySubtreeList(b.subtreeHashes, b.coinbaseBUMP, headerMerkleRoot); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return b.subtreeHashes, nil
+			return b.subtreeHashes, nil, nil
 		}()
 		if err == nil {
-			return hashes, nil
+			return hashes, leaves0, nil
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		logger.Debug("datahub block not proven against its header", zap.String("url", base), zap.Error(err))
 		urlErrors = append(urlErrors, fmt.Sprintf("url[%d] %q: %v", i, base, err))
 	}
-	return nil, errors.New(strings.Join(urlErrors, "; "))
+	return nil, nil, errors.New(strings.Join(urlErrors, "; "))
+}
+
+// verifySubtreeListFromLeaves proves a block served without a coinbase BUMP:
+// subtree 0's leaves (verified against its listed root, placeholder first)
+// with the block's own coinbase txid in place of the placeholder give the
+// corrected subtree-0 root, and the subtree list must then fold to
+// headerMerkleRoot exactly as verifySubtreeList checks. It returns subtree
+// 0's leaves.
+func verifySubtreeListFromLeaves(ctx context.Context, datahubURLs []string, b blockBinary,
+	headerMerkleRoot *chainhash.Hash, maxContentBytes int64,
+) ([]chainhash.Hash, error) {
+	if b.coinbaseTxID == nil {
+		return nil, errors.New("block has no coinbase BUMP and its coinbase does not parse")
+	}
+	leaves, err := fetchVerifiedSubtree(ctx, datahubURLs, b.subtreeHashes[0], maxContentBytes)
+	if err != nil {
+		return nil, fmt.Errorf("subtree 0 (%s): %w", b.subtreeHashes[0], err)
+	}
+	if leaves[0] != chainhash.Hash(subtreepkg.CoinbasePlaceholder) {
+		return nil, errors.New("subtree 0 does not open with the coinbase placeholder")
+	}
+	corrected0 := append([]chainhash.Hash{*b.coinbaseTxID}, leaves[1:]...)
+	corrected, err := subtreeRoot(corrected0)
+	if err != nil {
+		return nil, err
+	}
+	internalHeight := int(math.Ceil(math.Log2(float64(len(leaves)))))
+	if err := verifySubtreeListWith(b.subtreeHashes, &corrected, internalHeight, headerMerkleRoot); err != nil {
+		return nil, err
+	}
+	return leaves, nil
 }
 
 // verifySubtreeList proves that subtreeHashes, as a DataHub served them, are
@@ -158,6 +203,21 @@ func verifySubtreeList(subtreeHashes []chainhash.Hash, coinbaseBUMP []byte, head
 		return fmt.Errorf("parse coinbase BUMP: %w", err)
 	}
 	internalHeight := len(cbPath.Path) - int(math.Ceil(math.Log2(float64(n))))
+	return verifySubtreeListWith(subtreeHashes, corrected, internalHeight, headerMerkleRoot)
+}
+
+// verifySubtreeListWith folds subtreeHashes, with subtree 0's root replaced
+// by corrected, to the block root and checks it against headerMerkleRoot,
+// trying every lift of a short final subtree up to internalHeight (subtree
+// 0's tree height).
+func verifySubtreeListWith(subtreeHashes []chainhash.Hash, corrected *chainhash.Hash, internalHeight int, headerMerkleRoot *chainhash.Hash) error {
+	n := len(subtreeHashes)
+	if n == 1 {
+		if !corrected.IsEqual(headerMerkleRoot) {
+			return errors.New("the single subtree does not give the header merkle root")
+		}
+		return nil
+	}
 	tops := append([]chainhash.Hash(nil), subtreeHashes...)
 	tops[0] = *corrected
 	lifted := subtreeHashes[n-1]

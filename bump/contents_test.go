@@ -26,6 +26,7 @@ type contentsFixture struct {
 	subtrees   map[string][]byte // subtree root (display hex) -> leaf bytes
 	txids      []chainhash.Hash  // every non-coinbase txid in the block
 	subtreeIDs []chainhash.Hash
+	bumpLen    int // length of the coinbase BUMP that ends blockBin
 }
 
 func leafHash(b byte) chainhash.Hash {
@@ -119,7 +120,16 @@ func newContentsFixture(t *testing.T, finalLeaves int) *contentsFixture {
 		},
 		txids:      append(append([]chainhash.Hash(nil), sub0[1:]...), sub1...),
 		subtreeIDs: []chainhash.Hash{sub0Root, sub1Root},
+		bumpLen:    len(bumpBytes),
 	}
+}
+
+// withoutCoinbaseBUMP is the fixture as a DataHub serves it with no coinbase
+// BUMP after the block height (the e2e synthetic blocks are served this way).
+func (f *contentsFixture) withoutCoinbaseBUMP() *contentsFixture {
+	f2 := *f
+	f2.blockBin = append(append([]byte(nil), f.blockBin[:len(f.blockBin)-f.bumpLen-1]...), 0x00)
+	return &f2
 }
 
 // serve answers /block and /subtree like a DataHub; tamper rewrites a
@@ -301,5 +311,57 @@ func TestFetchVerifiedBlockTxIDs_CoinbaseOnlyBlock(t *testing.T) {
 	bin, _ = coinbaseOnlyBlock(t, &other)
 	if _, err := FetchVerifiedBlockTxIDs(context.Background(), []string{serveBlock(t, hash, bin)}, hash, &other, 0, nil); !errors.Is(err, ErrBlockContentsUnverifiable) {
 		t.Errorf("subtree-less block whose coinbase is not the root: err = %v, want ErrBlockContentsUnverifiable", err)
+	}
+}
+
+// TestFetchVerifiedBlockTxIDs_NoCoinbaseBUMP: a block served without a
+// coinbase BUMP is proven from subtree 0's own leaves, with the block's
+// coinbase txid in place of the placeholder; anything that does not then
+// fold to the header root is still unverifiable.
+func TestFetchVerifiedBlockTxIDs_NoCoinbaseBUMP(t *testing.T) {
+	for _, finalLeaves := range []int{4, 2, 1} {
+		f := newContentsFixture(t, finalLeaves).withoutCoinbaseBUMP()
+		got, err := FetchVerifiedBlockTxIDs(context.Background(), []string{f.serve(t, nil)}, f.blockHash, &f.root, 0, nil)
+		if err != nil {
+			t.Fatalf("final subtree of %d leaves: %v", finalLeaves, err)
+		}
+		if len(got) != len(f.txids) {
+			t.Errorf("final subtree of %d leaves: got %d txids, want %d", finalLeaves, len(got), len(f.txids))
+		}
+		for _, id := range f.txids {
+			if _, ok := got[id]; !ok {
+				t.Errorf("final subtree of %d leaves: txid %s missing", finalLeaves, id)
+			}
+		}
+	}
+
+	f := newContentsFixture(t, 4).withoutCoinbaseBUMP()
+	swapLeaf := func(leaves []byte) []byte {
+		leaves[len(leaves)-1] ^= 0xff
+		return leaves
+	}
+	if _, err := FetchVerifiedBlockTxIDs(context.Background(), []string{f.serve(t, swapLeaf)}, f.blockHash, &f.root, 0, nil); !errors.Is(err, ErrBlockContentsUnverifiable) {
+		t.Errorf("altered leaf: err = %v, want ErrBlockContentsUnverifiable", err)
+	}
+
+	// A swapped but self-consistent final subtree does not fold to the root.
+	fake := []chainhash.Hash{leafHash(0x41), leafHash(0x42), leafHash(0x43), leafHash(0x44)}
+	fakeRoot := mustSubtreeRoot(t, fake)
+	swapped := *f
+	swapped.blockBin = bytes.Replace(f.blockBin, f.subtreeIDs[1][:], fakeRoot[:], 1)
+	swapped.subtrees = map[string][]byte{
+		f.subtreeIDs[0].String(): f.subtrees[f.subtreeIDs[0].String()],
+		fakeRoot.String():        leafBytes(fake),
+	}
+	if _, err := FetchVerifiedBlockTxIDs(context.Background(), []string{swapped.serve(t, nil)}, f.blockHash, &f.root, 0, nil); !errors.Is(err, ErrBlockContentsUnverifiable) {
+		t.Errorf("swapped subtree: err = %v, want ErrBlockContentsUnverifiable", err)
+	}
+
+	// A different coinbase gives a different subtree-0 root.
+	otherCB := *f
+	otherCB.blockBin = append([]byte(nil), f.blockBin...)
+	otherCB.blockBin[len(otherCB.blockBin)-3] ^= 0x01 // the coinbase's last locktime byte
+	if _, err := FetchVerifiedBlockTxIDs(context.Background(), []string{otherCB.serve(t, nil)}, f.blockHash, &f.root, 0, nil); !errors.Is(err, ErrBlockContentsUnverifiable) {
+		t.Errorf("other coinbase: err = %v, want ErrBlockContentsUnverifiable", err)
 	}
 }
