@@ -81,11 +81,16 @@ func backoff(fails int, minB, maxB time.Duration) time.Duration {
 	return min(d, maxB)
 }
 
-// pruneVictims picks rows to delete: unreachable non-static rows whose last
-// success (or first sighting, if never reached) is older than pruneAfter,
-// then, while the table is over maxTracked, the oldest non-reachable
-// non-static rows. Reachable and static rows are never evicted.
-func pruneVictims(peers []store.SVPeer, now time.Time, pol crawlPolicy) []string {
+// pruneVictims picks rows to delete from the candidates in peers:
+// unreachable non-static rows whose last success (or first sighting, if
+// never reached) is older than pruneAfter, and incompatible non-static rows
+// first seen longer ago than pruneAfter (their handshakes succeed, so
+// LastSuccess keeps refreshing and can't age them). Then, while the table
+// is over maxTracked, the oldest remaining non-reachable non-static rows.
+// total is the whole table's size, which can exceed len(peers) when the
+// caller holds some rows back (inflight); they still count toward the cap.
+// Reachable and static rows are never evicted.
+func pruneVictims(peers []store.SVPeer, total int, now time.Time, pol crawlPolicy) []string {
 	ref := func(p store.SVPeer) time.Time {
 		if !p.LastSuccess.IsZero() {
 			return p.LastSuccess
@@ -98,13 +103,15 @@ func pruneVictims(peers []store.SVPeer, now time.Time, pol crawlPolicy) []string
 		if p.Source == store.SVPeerSourceStatic || p.State == store.SVPeerStateReachable {
 			continue
 		}
-		if p.State == store.SVPeerStateUnreachable && now.Sub(ref(p)) > pol.pruneAfter {
+		stale := (p.State == store.SVPeerStateUnreachable && now.Sub(ref(p)) > pol.pruneAfter) ||
+			(p.State == store.SVPeerStateIncompatible && now.Sub(p.FirstSeen) > pol.pruneAfter)
+		if stale {
 			victims = append(victims, p.Addr)
 			continue
 		}
 		evictable = append(evictable, p)
 	}
-	over := len(peers) - len(victims) - pol.maxTracked
+	over := total - len(victims) - pol.maxTracked
 	if over <= 0 {
 		return victims
 	}

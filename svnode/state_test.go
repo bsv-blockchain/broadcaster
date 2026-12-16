@@ -125,10 +125,35 @@ func TestPruneVictims(t *testing.T) {
 		mk("4.4.4.4:8333", store.SVPeerSourceGossip, store.SVPeerStateUnverified, time.Time{}, now),                 // fresh: kept unless over cap
 		mk("5.5.5.5:8333", store.SVPeerSourceGossip, store.SVPeerStateUnverified, time.Time{}, now.Add(-time.Hour)), // older unverified: evicted for cap
 	}
-	got := pruneVictims(peers, now, testPolicy)
+	got := pruneVictims(peers, len(peers), now, testPolicy)
 	sort.Strings(got)
 	want := []string{"1.1.1.1:8333", "5.5.5.5:8333"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("pruneVictims = %v, want %v", got, want)
+	}
+
+	// Rows held back as inflight still count toward max_tracked: with one
+	// more row in the table than in the candidate set, the fresh unverified
+	// row goes too.
+	got = pruneVictims(peers, len(peers)+1, now, testPolicy)
+	sort.Strings(got)
+	want = []string{"1.1.1.1:8333", "4.4.4.4:8333", "5.5.5.5:8333"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("pruneVictims with inflight rows = %v, want %v", got, want)
+	}
+}
+
+// Incompatible rows age out like unreachable ones. Their handshakes succeed,
+// so LastSuccess keeps refreshing; age is measured from FirstSeen instead.
+func TestPruneVictims_IncompatibleAgesOut(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-8 * 24 * time.Hour)
+	peers := []store.SVPeer{
+		{Addr: "1.1.1.1:8333", Network: "mainnet", Source: store.SVPeerSourceGossip, State: store.SVPeerStateIncompatible, LastSuccess: now, FirstSeen: old},
+		{Addr: "2.2.2.2:8333", Network: "mainnet", Source: store.SVPeerSourceGossip, State: store.SVPeerStateIncompatible, LastSuccess: now, FirstSeen: now.Add(-time.Hour)},
+	}
+	got := pruneVictims(peers, len(peers), now, testPolicy)
+	if len(got) != 1 || got[0] != "1.1.1.1:8333" {
+		t.Fatalf("pruneVictims = %v, want only the old incompatible row", got)
 	}
 }

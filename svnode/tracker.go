@@ -23,7 +23,15 @@ type PeerStore interface {
 	DeleteSVPeers(ctx context.Context, addrs []string) error
 }
 
-const storeOpTimeout = 5 * time.Second
+const (
+	storeOpTimeout = 5 * time.Second
+	// maxNewPerProbe caps how many unknown addresses one probe's gossip may
+	// add, so a single peer can't fill the table with addresses it made up.
+	maxNewPerProbe = 100
+	// persistWarnEvery rate-limits persist-failure warnings: a store outage
+	// fails every write, and one line per row per probe would flood the log.
+	persistWarnEvery = time.Minute
+)
 
 // Tracker discovers SV nodes (DNS seeds, static peers, addr gossip), probes
 // them on a schedule and keeps the shared sv_peers table current. It runs in
@@ -48,6 +56,22 @@ type Tracker struct {
 
 	tick           time.Duration
 	bootstrapEvery time.Duration
+	// bootstrapRetry replaces bootstrapEvery after a bootstrap that found no
+	// seed addresses while nothing live is tracked (e.g. DNS was down at
+	// start), so the tracker doesn't sit empty for an hour.
+	bootstrapRetry time.Duration
+
+	// kick wakes Start's loop when a probe finishes, so its worker slot is
+	// refilled at once rather than on the next tick.
+	kick chan struct{}
+
+	// lastBoot and bootEmpty are only touched by the Start goroutine.
+	lastBoot  time.Time
+	bootEmpty bool
+
+	warnMu         sync.Mutex
+	lastWarn       time.Time
+	suppressedFail int
 
 	mu       sync.Mutex
 	peers    map[string]store.SVPeer
@@ -72,43 +96,83 @@ func newTracker(cfg config.SVNodesConfig, network string, params *chaincfg.Param
 	return &Tracker{
 		cfg: cfg, network: network, params: params, logger: logger, store: st, prober: prober,
 		lookup: defaultLookup, now: time.Now, pol: policyFrom(cfg.Crawler),
-		tick: 5 * time.Second, bootstrapEvery: time.Hour,
+		tick: 5 * time.Second, bootstrapEvery: time.Hour, bootstrapRetry: time.Minute,
+		kick:  make(chan struct{}, 1),
 		peers: map[string]store.SVPeer{}, inflight: map[string]bool{},
 	}
 }
 
 func (t *Tracker) Name() string { return "sv-tracker" }
 
+// Start signals ready as soon as the table is loaded: relay and the rest of
+// the pod must not wait on DNS seeds or probes, which are best-effort.
 func (t *Tracker) Start(ctx context.Context) error {
 	t.load(ctx)
+	t.SignalReady()
+	t.reportGauges()
 	if len(seedHosts(t.cfg, t.params)) == 0 && len(t.cfg.StaticPeers) == 0 && t.count() == 0 {
 		t.logger.Info("no SV seeds or static peers for this network; sv tracker idle", zap.String("network", t.network))
-		t.SignalReady()
 		<-ctx.Done()
 		return nil
 	}
-	t.bootstrap(ctx)
-	t.SignalReady()
+	// Prune what was loaded before adding to it, so a table bloated by an
+	// earlier run (or a lowered max_tracked) shrinks at once.
+	t.prune(ctx)
+	t.runBootstrap(ctx)
 
 	sem := make(chan struct{}, t.cfg.Crawler.Workers)
 	ticker := time.NewTicker(t.tick)
 	defer ticker.Stop()
-	lastBoot := t.now()
+	t.dispatch(ctx, sem)
 	for {
 		select {
 		case <-ctx.Done():
 			t.wg.Wait()
 			return nil
+		case <-t.kick:
+			t.dispatch(ctx, sem)
 		case <-ticker.C:
-			if t.now().Sub(lastBoot) >= t.bootstrapEvery {
-				t.bootstrap(ctx)
+			if ctx.Err() != nil {
+				// select picks among ready cases at random; don't start a
+				// bootstrap or probes that would only fail on shutdown.
+				continue
+			}
+			if t.bootstrapDue() {
+				t.runBootstrap(ctx)
 				t.prune(ctx)
-				lastBoot = t.now()
 			}
 			t.dispatch(ctx, sem)
 			t.reportGauges()
 		}
 	}
+}
+
+// runBootstrap bootstraps and records whether it came up empty, which
+// shortens the wait before the next attempt.
+func (t *Tracker) runBootstrap(ctx context.Context) {
+	added := t.bootstrap(ctx)
+	t.lastBoot = t.now()
+	t.bootEmpty = added == 0 && !t.hasLive()
+}
+
+func (t *Tracker) bootstrapDue() bool {
+	every := t.bootstrapEvery
+	if t.bootEmpty {
+		every = t.bootstrapRetry
+	}
+	return t.now().Sub(t.lastBoot) >= every
+}
+
+// hasLive reports whether any row is reachable or still to be probed.
+func (t *Tracker) hasLive() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, p := range t.peers {
+		if p.State == store.SVPeerStateReachable || p.State == store.SVPeerStateUnverified {
+			return true
+		}
+	}
+	return false
 }
 
 // Stop waits for in-flight probes. Callers cancel Start's context first;
@@ -144,12 +208,17 @@ func (t *Tracker) count() int {
 	return len(t.peers)
 }
 
-// bootstrap adds static peers (always, re-marking them static) and resolved
-// DNS seed addresses (within max_tracked).
-func (t *Tracker) bootstrap(ctx context.Context) {
+// bootstrap adds static peers (always, re-marking them static), demotes
+// rows that were static but are no longer configured, and adds resolved DNS
+// seed addresses (within max_tracked). It returns how many seed addresses
+// it added.
+func (t *Tracker) bootstrap(ctx context.Context) int {
 	now := t.now()
+	static := make(map[string]bool, len(t.cfg.StaticPeers))
+	var writes []store.SVPeer
+	t.mu.Lock()
 	for _, addr := range t.cfg.StaticPeers {
-		t.mu.Lock()
+		static[addr] = true
 		p, ok := t.peers[addr]
 		if !ok {
 			p = newPeer(addr, t.network, store.SVPeerSourceStatic, now)
@@ -157,34 +226,61 @@ func (t *Tracker) bootstrap(ctx context.Context) {
 		changed := !ok || p.Source != store.SVPeerSourceStatic
 		p.Source = store.SVPeerSourceStatic
 		t.peers[addr] = p
-		// A probe or initial persist in flight owns the row's next write. A
-		// probe reads the updated Source from the map and persists it; an
-		// initial gossip/seed persist may still write the old Source, which
-		// the row's first probe (due immediately) corrects.
-		own := changed && !t.inflight[addr]
-		if own {
-			t.inflight[addr] = true
-		}
-		t.mu.Unlock()
-		if own {
-			t.persist(ctx, p)
-			t.release(addr)
+		if changed {
+			writes = append(writes, p)
 		}
 	}
+	// A static peer removed from config becomes an ordinary gossip row, so
+	// it ages out through prune like any other.
+	for addr, p := range t.peers {
+		if p.Source == store.SVPeerSourceStatic && !static[addr] {
+			p.Source = store.SVPeerSourceGossip
+			t.peers[addr] = p
+			writes = append(writes, p)
+		}
+	}
+	// A probe or initial persist in flight owns the row's next write. A
+	// probe reads the updated Source from the map and persists it; an
+	// initial gossip/seed persist may still write the old Source, which the
+	// row's first probe (due immediately) corrects.
+	owned := writes[:0]
+	for _, p := range writes {
+		if !t.inflight[p.Addr] {
+			t.inflight[p.Addr] = true
+			owned = append(owned, p)
+		}
+	}
+	t.mu.Unlock()
+	t.persistOwned(ctx, owned)
+
+	// Static peers are stored and dialed as written (host:port); only DNS
+	// seeds are resolved here.
 	seeds := resolveHosts(ctx, seedHosts(t.cfg, t.params), t.params.DefaultPort, t.lookup)
-	t.addDiscovered(ctx, seeds, store.SVPeerSourceSeed)
+	return t.addDiscovered(ctx, seeds, store.SVPeerSourceSeed, 0)
+}
+
+// persistOwned persists rows whose inflight marks the caller took, releasing
+// each mark. Once ctx ends it stops writing but still releases every mark.
+func (t *Tracker) persistOwned(ctx context.Context, rows []store.SVPeer) {
+	for _, p := range rows {
+		if ctx.Err() == nil {
+			t.persist(ctx, p)
+		}
+		t.release(p.Addr)
+	}
 }
 
 // addDiscovered inserts unknown, dialable addresses as unverified rows while
-// the table is under max_tracked. New rows stay inflight until their initial
-// upsert lands, so a probe can't be dispatched (and persist a newer row)
-// ahead of it.
-func (t *Tracker) addDiscovered(ctx context.Context, addrs []string, source string) {
+// the table is under max_tracked, at most limit of them (0: no limit). New
+// rows stay inflight until their initial upsert lands, so a probe can't be
+// dispatched (and persist a newer row) ahead of it. It returns how many rows
+// it added.
+func (t *Tracker) addDiscovered(ctx context.Context, addrs []string, source string, limit int) int {
 	now := t.now()
 	var added []store.SVPeer
 	t.mu.Lock()
 	for _, a := range addrs {
-		if len(t.peers) >= t.pol.maxTracked {
+		if len(t.peers) >= t.pol.maxTracked || (limit > 0 && len(added) >= limit) {
 			break
 		}
 		if _, known := t.peers[a]; known || !routable(a, t.cfg.AllowPrivate) {
@@ -196,10 +292,8 @@ func (t *Tracker) addDiscovered(ctx context.Context, addrs []string, source stri
 		added = append(added, p)
 	}
 	t.mu.Unlock()
-	for _, p := range added {
-		t.persist(ctx, p)
-		t.release(p.Addr)
-	}
+	t.persistOwned(ctx, added)
+	return len(added)
 }
 
 func (t *Tracker) release(addr string) {
@@ -242,8 +336,13 @@ func (t *Tracker) dispatch(ctx context.Context, sem chan struct{}) {
 		sem <- struct{}{}
 		go func(addr string) {
 			defer t.wg.Done()
-			defer func() { <-sem }()
 			t.probeOne(ctx, addr)
+			<-sem
+			// Wake Start to refill the slot; a pending kick already will.
+			select {
+			case t.kick <- struct{}{}:
+			default:
+			}
 		}(p.Addr)
 	}
 }
@@ -278,10 +377,14 @@ func (t *Tracker) probeOne(ctx context.Context, addr string) {
 	t.persist(ctx, p)
 	t.release(addr)
 	if err == nil {
-		t.addDiscovered(ctx, res.Addrs, store.SVPeerSourceGossip)
+		t.addDiscovered(ctx, res.Addrs, store.SVPeerSourceGossip, maxNewPerProbe)
 	}
 }
 
+// prune deletes pruneVictims from the map, then the table. A race remains
+// and is accepted: between the two, a probe's gossip can re-add a victim
+// and persist it, and the delete may then remove that new row from the
+// table while the map keeps it. The row's next probe upserts it again.
 func (t *Tracker) prune(ctx context.Context) {
 	t.mu.Lock()
 	rows := make([]store.SVPeer, 0, len(t.peers))
@@ -290,7 +393,7 @@ func (t *Tracker) prune(ctx context.Context) {
 			rows = append(rows, p)
 		}
 	}
-	victims := pruneVictims(rows, t.now(), t.pol)
+	victims := pruneVictims(rows, len(t.peers), t.now(), t.pol)
 	for _, a := range victims {
 		delete(t.peers, a)
 	}
@@ -308,9 +411,25 @@ func (t *Tracker) prune(ctx context.Context) {
 func (t *Tracker) persist(ctx context.Context, p store.SVPeer) {
 	pctx, cancel := context.WithTimeout(ctx, storeOpTimeout)
 	defer cancel()
-	if err := t.store.UpsertSVPeer(pctx, p); err != nil {
-		t.logger.Warn("persisting sv peer failed", zap.String("peer", p.Addr), zap.Error(err))
+	err := t.store.UpsertSVPeer(pctx, p)
+	if err == nil || ctx.Err() != nil {
+		// A failure on shutdown says nothing about the store.
+		return
 	}
+	now := t.now()
+	t.warnMu.Lock()
+	if !t.lastWarn.IsZero() && now.Sub(t.lastWarn) < persistWarnEvery {
+		t.suppressedFail++
+		t.warnMu.Unlock()
+		t.logger.Debug("persisting sv peer failed", zap.String("peer", p.Addr), zap.Error(err))
+		return
+	}
+	count := t.suppressedFail + 1
+	t.suppressedFail = 0
+	t.lastWarn = now
+	t.warnMu.Unlock()
+	t.logger.Warn("persisting sv peers failed",
+		zap.Int("count", count), zap.String("last_peer", p.Addr), zap.Error(err))
 }
 
 func (t *Tracker) reportGauges() {

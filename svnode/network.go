@@ -13,8 +13,9 @@ import (
 	"github.com/bsv-blockchain/broadcaster/config"
 )
 
-// dnsLookupTimeout bounds each seed or static-peer resolution so one slow
-// resolver cannot hold up the tracker's startup.
+// dnsLookupTimeout bounds each DNS seed resolution so one slow resolver
+// cannot hold up a bootstrap. Static peers are never resolved: they are
+// stored as written (host:port) and dialed as-is.
 const dnsLookupTimeout = 5 * time.Second
 
 // lookupFunc resolves a hostname; injectable so tests never hit DNS.
