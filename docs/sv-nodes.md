@@ -26,7 +26,7 @@ is purely best-effort and additive:
 - A `reject` from an SV peer is logged and counted; it never changes a
   transaction's status, never triggers a resubmission, and is not visible on
   `GET /tx/{txid}`. It does feed the relay pool's own peer rotation (see
-  Observability) — that only changes which SV nodes we're connected to, not
+  Troubleshooting) — that only changes which SV nodes we're connected to, not
   any transaction's status.
 - A peer that sends unsolicited block data (we never request blocks) is
   disconnected. Relay only dials out; it never accepts inbound connections.
@@ -109,6 +109,11 @@ part of this block — watch `bsv_broadcaster_sv_relay_connected` instead.
   "peers": {"unverified": 3, "reachable": 41, "unreachable": 12, "incompatible": 2}
 }
 ```
+
+`peers` is omitted until the first `sv_peers` read succeeds — a block
+showing only `"enabled": true` means this api-server pod can't read the
+table (a store problem, not a tracker/relay one). When `sv_nodes.enabled` is
+`false` the block is just `{"enabled": false}`.
 
 Metrics (all prefixed `bsv_broadcaster_`):
 
