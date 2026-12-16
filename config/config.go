@@ -2459,9 +2459,6 @@ const minRetentionDays = 7
 // overflow into a tiny or negative value.
 const maxRetentionDays = 36500
 
-// validateRetention checks every tier's retention_days. It applies whether
-// or not rate limiting is enabled: retention follows the caller's tier
-// (anonymous when auth is off) either way.
 // validateMinerQuorum bounds the advisory miner-quorum settings: a window
 // larger than one lastblocks read can carry, a threshold outside 0-100, and a
 // miners entry whose hosts are not bare host names.
@@ -2487,6 +2484,9 @@ func validateMinerQuorum(mq MinerQuorumConfig) error {
 	return nil
 }
 
+// validateRetention checks every tier's retention_days. It applies whether
+// or not rate limiting is enabled: retention follows the caller's tier
+// (anonymous when auth is off) either way.
 func validateRetention(rl RateLimitConfig) error {
 	check := func(name string, days int) error {
 		if days != 0 && (days < minRetentionDays || days > maxRetentionDays) {
