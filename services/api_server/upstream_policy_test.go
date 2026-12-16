@@ -224,7 +224,8 @@ func TestRefreshUpstreamPolicy_KeepsSnapshotOnStoreError(t *testing.T) {
 			Policy: &store.EndpointPolicy{MiningFeeSatoshis: 50, MiningFeeBytes: 1000},
 		},
 	}}
-	srv, router := setupPolicyServer(ms, config.ValidatorConfig{}, nil)
+	// Enforce 1 sat/kB so the upstream 50 sat/kB is not raised to the floor.
+	srv, router := setupPolicyServer(ms, config.ValidatorConfig{MinFeePerKB: 1}, nil)
 
 	srv.refreshUpstreamPolicy(t.Context())
 	first := srv.upstreamPolicy.Load()

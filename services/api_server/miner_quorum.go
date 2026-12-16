@@ -188,9 +188,14 @@ func nodeLinksToMiner(key, nodeURL string, mappings []config.MinerNodeMapping) b
 // counts neither toward its miner's rate nor toward the node fallback. Both
 // results are therefore at most maxFeePerKB, whatever is announced.
 //
+// The result is never below minFeePerKB, the rate intake enforces
+// (policy.miningFee): a client paying a lower rate would be rejected by this
+// broadcaster before any miner saw the transaction. When minFeePerKB is above
+// maxFeePerKB, the result is minFeePerKB.
+//
 // nodes must hold only entries with a non-zero MiningFee.Bytes.
 func computeMinerQuorum(blocks []recentBlock, nodes []models.UpstreamNodePolicy,
-	mappings []config.MinerNodeMapping, windowBlocks, thresholdPercent int, maxFeePerKB uint64,
+	mappings []config.MinerNodeMapping, windowBlocks, thresholdPercent int, maxFeePerKB, minFeePerKB uint64,
 ) (models.MinerQuorum, map[string]string) {
 	q := models.MinerQuorum{
 		ThresholdPercent: thresholdPercent,
@@ -295,6 +300,7 @@ func computeMinerQuorum(blocks []recentBlock, nodes []models.UpstreamNodePolicy,
 	}
 
 	q.Basis = basis
+	fee = max(fee, minFeePerKB)
 	q.MiningFee = &models.FeeAmount{Satoshis: fee, Bytes: miningFeeBytesBasis}
 	for _, agg := range order {
 		if agg.hasFee && agg.feePerKB <= fee {

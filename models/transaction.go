@@ -496,7 +496,8 @@ const (
 // the last WindowBlocks blocks accept, with the counts that support it.
 type MinerQuorum struct {
 	// MiningFee is the recommended rate in satoshis per 1000 bytes. Absent
-	// when Basis is "unavailable".
+	// when Basis is "unavailable". Never below the rate intake enforces
+	// (Policy.MiningFee).
 	MiningFee        *FeeAmount `json:"miningFee,omitempty"`
 	Basis            string     `json:"basis"`
 	ThresholdPercent int        `json:"thresholdPercent"`
@@ -516,7 +517,8 @@ type MinerQuorum struct {
 	NodesTotal   int `json:"nodesTotal"`
 	// FeeCeiling is the highest advertised rate the quorum counts. Node
 	// announcements are unauthenticated: a node above it is listed but left
-	// out of every rate here, so MiningFee never exceeds it.
+	// out of every rate here, so MiningFee never exceeds it, unless the rate
+	// intake enforces, which MiningFee is never below, is higher.
 	// NodesAboveCeiling counts those nodes.
 	FeeCeiling        *FeeAmount `json:"feeCeiling,omitempty"`
 	NodesAboveCeiling int        `json:"nodesAboveCeiling"`

@@ -184,8 +184,11 @@ paths:
         one of the `hosts` of a `validator.miner_quorum.miners` entry, or a
         subdomain of one. Node announcements are unauthenticated, so the rate
         never exceeds `feeCeiling`: a node advertising more is listed but not
-        counted (`nodesAboveCeiling`). Blocks whose miner has no linked node
-        count against the threshold. `upstream` is absent until
+        counted (`nodesAboveCeiling`). The rate is never below
+        `policy.miningFee`, the rate intake enforces, and is raised to it when
+        the upstream rate is lower, even above `feeCeiling`. Blocks whose
+        miner has no linked node count against the threshold. `upstream` is
+        absent until
         the first snapshot after start-up, and when the operator disables it.
       responses:
         "200":
@@ -1904,7 +1907,8 @@ components:
           description: >-
             Listed upstream nodes that advertise more than feeCeiling. Node
             announcements are unauthenticated, so their rates are not counted
-            and miningFee never exceeds feeCeiling.
+            and miningFee never exceeds feeCeiling, unless policy.miningFee
+            (the floor under miningFee) is higher.
         miners:
           type: array
           description: Each miner in the window, most blocks first.

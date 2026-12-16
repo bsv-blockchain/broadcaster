@@ -141,7 +141,7 @@ func (s *Server) refreshUpstreamPolicy(ctx context.Context) {
 	blocks := s.recentBlockWindow(rctx)
 
 	quorum, nodeMiner := computeMinerQuorum(blocks, nodes, s.cfg.Validator.MinerQuorum.Miners,
-		s.minerQuorumWindow(), s.minerQuorumThreshold(), s.minerQuorumMaxFeePerKB())
+		s.minerQuorumWindow(), s.minerQuorumThreshold(), s.minerQuorumMaxFeePerKB(), s.resolveMiningFee().Satoshis)
 	for i := range nodes {
 		nodes[i].Miner = nodeMiner[nodes[i].URL]
 	}

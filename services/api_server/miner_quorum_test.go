@@ -191,7 +191,7 @@ func TestComputeMinerQuorum(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			q, _ := computeMinerQuorum(c.blocks, c.nodes, nil, 100, c.threshold, testFeeCeiling)
+			q, _ := computeMinerQuorum(c.blocks, c.nodes, nil, 100, c.threshold, testFeeCeiling, 0)
 			if q.Basis != c.wantBasis {
 				t.Fatalf("basis = %q, want %q (%+v)", q.Basis, c.wantBasis, q)
 			}
@@ -229,7 +229,7 @@ func TestComputeMinerQuorum_MinersAndNodeLabels(t *testing.T) {
 	}
 	maps := []config.MinerNodeMapping{{Name: "antpool", Hosts: []string{"edge.example.org"}}}
 
-	q, labels := computeMinerQuorum(blocks, nodes, maps, len(blocks), 51, testFeeCeiling)
+	q, labels := computeMinerQuorum(blocks, nodes, maps, len(blocks), 51, testFeeCeiling, 0)
 
 	if q.TipHeight != 1000 {
 		t.Errorf("tipHeight = %d, want 1000", q.TipHeight)
@@ -306,7 +306,7 @@ func TestComputeMinerQuorum_FeeCeiling(t *testing.T) {
 		node("https://tn.taal-fast.com/api/v1", 9_000_000_000_000_000_000/1000),
 		node("https://tn.gorillapool.io/api/v1", 50),
 	}
-	q, labels := computeMinerQuorum(blocks, nodes, nil, 100, 51, 1000)
+	q, labels := computeMinerQuorum(blocks, nodes, nil, 100, 51, 1000, 0)
 	if q.Basis != models.MinerQuorumBasisBlocks || q.MiningFee == nil || q.MiningFee.Satoshis != 100 {
 		t.Fatalf("quorum = %+v %+v, want basis blocks at 100 sat/kB", q.Basis, q.MiningFee)
 	}
@@ -326,14 +326,52 @@ func TestComputeMinerQuorum_FeeCeiling(t *testing.T) {
 	for i := range 10 {
 		sybils = append(sybils, node(fmt.Sprintf("https://s%d.example/api/v1", i), 5000))
 	}
-	q, _ = computeMinerQuorum(nil, sybils, nil, 100, 51, 1000)
+	q, _ = computeMinerQuorum(nil, sybils, nil, 100, 51, 1000, 0)
 	if q.Basis != models.MinerQuorumBasisNodes || q.MiningFee == nil || q.MiningFee.Satoshis != 10 {
 		t.Errorf("node fallback = %+v %+v, want 10 sat/kB from the one node under the ceiling", q.Basis, q.MiningFee)
 	}
 
 	// Only nodes above the ceiling: nothing to recommend.
-	q, _ = computeMinerQuorum(nil, sybils[1:], nil, 100, 51, 1000)
+	q, _ = computeMinerQuorum(nil, sybils[1:], nil, 100, 51, 1000, 0)
 	if q.Basis != models.MinerQuorumBasisUnavailable || q.MiningFee != nil {
 		t.Errorf("all nodes above the ceiling: %+v %+v, want unavailable", q.Basis, q.MiningFee)
+	}
+}
+
+// TestComputeMinerQuorum_FloorAtEnforcedFee: the recommended rate is never
+// below the rate intake enforces. Upstream nodes that advertise less (a pinned
+// min_fee_per_kb above the network, or Teranodes advertising 0) would
+// otherwise recommend a rate that this broadcaster rejects.
+func TestComputeMinerQuorum_FloorAtEnforcedFee(t *testing.T) {
+	blocks := blocksFor(minerRun{minerTAAL, 60}, minerRun{minerGorilla, 40})
+	nodes := []models.UpstreamNodePolicy{
+		node("https://tn.taal.com/api/v1", 0),
+		node("https://tn.gorillapool.io/api/v1", 50),
+	}
+
+	q, _ := computeMinerQuorum(blocks, nodes, nil, 100, 51, 1000, 100)
+	if q.Basis != models.MinerQuorumBasisBlocks || q.MiningFee == nil || q.MiningFee.Satoshis != 100 {
+		t.Fatalf("quorum = %+v %+v, want basis blocks raised to the enforced 100 sat/kB", q.Basis, q.MiningFee)
+	}
+	if q.CoveredBlocks != 100 || q.NodesCovered != 2 {
+		t.Errorf("coveredBlocks = %d, nodesCovered = %d, want 100 and 2 at the raised rate", q.CoveredBlocks, q.NodesCovered)
+	}
+
+	// The node fallback is floored the same way.
+	q, _ = computeMinerQuorum(nil, nodes, nil, 100, 51, 1000, 100)
+	if q.Basis != models.MinerQuorumBasisNodes || q.MiningFee == nil || q.MiningFee.Satoshis != 100 {
+		t.Errorf("node fallback = %+v %+v, want 100 sat/kB", q.Basis, q.MiningFee)
+	}
+
+	// An enforced fee above the ceiling still wins: anything lower is rejected.
+	q, _ = computeMinerQuorum(blocks, nodes, nil, 100, 51, 1000, 2000)
+	if q.MiningFee == nil || q.MiningFee.Satoshis != 2000 {
+		t.Errorf("enforced fee above the ceiling: miningFee = %+v, want 2000", q.MiningFee)
+	}
+
+	// Upstream rates above the enforced fee are left alone.
+	q, _ = computeMinerQuorum(blocks, nodes, nil, 100, 51, 1000, 1)
+	if q.MiningFee == nil || q.MiningFee.Satoshis != 1 {
+		t.Errorf("enforced 1 sat/kB: miningFee = %+v, want TAAL's 0 raised to 1", q.MiningFee)
 	}
 }
