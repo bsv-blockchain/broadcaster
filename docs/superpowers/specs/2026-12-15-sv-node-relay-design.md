@@ -51,7 +51,8 @@ Owns discovery and peer state.
 - Seeds its table from the network's DNS seeds (`go-chaincfg` params, or
   `sv_nodes.dns_seeds` when set) and `sv_nodes.static_peers`.
 - Runs a bounded crawler: dial → version/verack → `getaddr` → collect `addr`
-  for up to ~5 s → disconnect. Gossiped addresses that pass
+  for up to ~35 s (SV nodes answer `getaddr` on a ~30 s Poisson timer;
+  the probe returns as soon as a full `addr` reply arrives) → disconnect. Gossiped addresses that pass
   `addrmgr.IsRoutable` are added to the table.
 - Writes per-peer state to the `sv_peers` store table.
 - Runs whether or not `p2p.datahub_discovery` is enabled.
@@ -62,9 +63,9 @@ Owns outbound relay connections.
 
 - Holds `sv_nodes.relay.peers` (default 8) persistent `peer.Peer`
   connections chosen from `reachable` rows in `sv_peers`.
-- `Relay(txs)` is non-blocking: it enqueues onto a bounded channel
-  (`relay.queue_size`, default 10 000); when full the txs are dropped and
-  `sv_relay_dropped_total` is incremented.
+- `Relay(txs)` is non-blocking: it enqueues the batch onto a bounded channel
+  (`relay.queue_size` batches, default 1000); when full the batch is dropped
+  and counted as `sv_relay_txs_total{outcome="dropped_queue"}`.
 - Puts each tx's standard serialization into a per-pod TTL cache keyed by
   txid and queues `inv` to each connected peer.
 - `OnGetData` serves `tx` from the cache; misses get `notfound`.
@@ -141,8 +142,7 @@ some probing; no leader election.
   `sv_relay_rejects_total{reason}`; also feeds rotation. Each served `tx` →
   `sv_relay_txs_total{outcome="served"}` (the best available signal that an
   SV node took it).
-- **Shutdown:** stop accepting relays, drain in-flight getdata (≤ 5 s),
-  disconnect.
+- **Shutdown:** stop accepting relays and disconnect every peer.
 
 The relay never changes a tx's status, never blocks or requeues a batch, and
 never relays a tx no Teranode accepted.
@@ -163,7 +163,7 @@ sv_nodes:
     max_tracked: 5000
   relay:
     peers: 8
-    queue_size: 10000
+    queue_size: 1000           # batches awaiting relay
     cache_ttl_seconds: 120
     cache_max_bytes: 268435456
 ```
