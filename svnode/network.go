@@ -66,8 +66,8 @@ func resolveHosts(ctx context.Context, hosts []string, defaultPort string, looku
 
 // routable reports whether addr is an ip:port we may dial. Gossip is
 // unauthenticated, so by default only globally routable addresses (Teranode's
-// addrmgr rules) are accepted; allowPrivate admits anything but the
-// unspecified address, for regtest and labs.
+// addrmgr rules) are accepted; allowPrivate admits private and loopback
+// addresses too, for regtest and labs.
 func routable(addr string, allowPrivate bool) bool {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -78,11 +78,23 @@ func routable(addr string, allowPrivate bool) bool {
 	if ip == nil || perr != nil || port == 0 {
 		return false
 	}
-	if allowPrivate {
-		return !ip.IsUnspecified()
+	na := wire.NewNetAddressIPPort(ip, uint16(port), 0)
+	// Never dialable over TCP in either mode: multicast, the reserved
+	// 240.0.0.0/4 block (which holds the broadcast address) and OnionCat Tor
+	// addresses, which need a Tor proxy we don't run. addrmgr.IsRoutable
+	// admits all three.
+	if ip.IsUnspecified() || ip.IsMulticast() || reservedIPv4.Contains(ip) || addrmgr.IsOnionCatTor(na) {
+		return false
 	}
-	return addrmgr.IsRoutable(wire.NewNetAddressIPPort(ip, uint16(port), 0))
+	if allowPrivate {
+		return true
+	}
+	return addrmgr.IsRoutable(na)
 }
+
+// reservedIPv4 is 240.0.0.0/4 (RFC 1112 "future use"), including
+// 255.255.255.255.
+var reservedIPv4 = &net.IPNet{IP: net.IPv4(240, 0, 0, 0), Mask: net.CIDRMask(4, 32)}
 
 // netAddrString formats a gossiped address as ip:port.
 func netAddrString(na *wire.NetAddress) string {

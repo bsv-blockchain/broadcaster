@@ -58,6 +58,14 @@ func TestRoutable(t *testing.T) {
 		{"0.0.0.0:8333", true, false},
 		{"8.8.8.8:0", false, false},
 		{"not-an-ip:8333", false, false},
+		{"224.0.0.1:8333", false, false},
+		{"224.0.0.1:8333", true, false},
+		{"[ff02::1]:8333", true, false},
+		{"240.0.0.1:8333", false, false},
+		{"240.0.0.1:8333", true, false},
+		{"255.255.255.255:8333", true, false},
+		{"[fd87:d87e:eb43::1]:8333", false, false},
+		{"[fd87:d87e:eb43::1]:8333", true, false},
 	}
 	for _, c := range cases {
 		if got := routable(c.addr, c.allowPrivate); got != c.want {

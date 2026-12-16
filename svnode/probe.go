@@ -70,18 +70,31 @@ func newWireProber(params *chaincfg.Params, logger *zap.Logger, allowPrivate boo
 }
 
 func (w *wireProber) Probe(ctx context.Context, addr string) (ProbeResult, error) {
-	start := time.Now()
 	dctx, cancel := context.WithTimeout(ctx, w.dialTimeout)
 	conn, err := w.dial(dctx, "tcp", addr)
 	cancel()
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("dial %s: %w", addr, err)
 	}
+	// Latency is the handshake round trip, not the TCP connect.
+	start := time.Now()
 
 	verack := make(chan struct{})
 	var once sync.Once
+	// The remote's own version message, not the peer's negotiated values:
+	// ProtocolVersion() is the minimum of ours and theirs.
+	var (
+		verMu  sync.Mutex
+		remote *wire.MsgVersion
+	)
 	addrs := make(chan []*wire.NetAddress, 8)
 	listeners := peer.MessageListeners{
+		OnVersion: func(_ *peer.Peer, m *wire.MsgVersion) *wire.MsgReject {
+			verMu.Lock()
+			remote = m
+			verMu.Unlock()
+			return nil
+		},
 		OnVerAck: func(*peer.Peer, *wire.MsgVerAck) { once.Do(func() { close(verack) }) },
 		OnAddr: func(_ *peer.Peer, m *wire.MsgAddr) {
 			select {
@@ -96,24 +109,43 @@ func (w *wireProber) Probe(ctx context.Context, addr string) (ProbeResult, error
 		return ProbeResult{}, fmt.Errorf("peer %s: %w", addr, err)
 	}
 	p.AssociateConnection(conn)
+	// gone closes when the peer disconnects for any reason (remote hangup,
+	// failed negotiation, protocol error), so the probe fails fast instead of
+	// waiting out its timers.
+	gone := make(chan struct{})
+	go func() {
+		p.WaitForDisconnect()
+		close(gone)
+	}()
 	defer func() {
 		p.DisconnectWithInfo("probe complete")
-		p.WaitForDisconnect()
+		<-gone
 	}()
 
 	select {
 	case <-verack:
+	case <-gone:
+		return ProbeResult{}, fmt.Errorf("peer %s disconnected during handshake", addr)
 	case <-time.After(w.handshakeTimeout):
 		return ProbeResult{}, fmt.Errorf("handshake with %s timed out", addr)
 	case <-ctx.Done():
 		return ProbeResult{}, ctx.Err()
 	}
+	latency := time.Since(start)
+
+	verMu.Lock()
+	v := remote
+	verMu.Unlock()
+	if v == nil {
+		// Unreachable: the version message precedes verack.
+		return ProbeResult{}, fmt.Errorf("peer %s: verack without version", addr)
+	}
 	res := ProbeResult{
-		UserAgent:       p.UserAgent(),
-		ProtocolVersion: p.ProtocolVersion(),
-		Services:        uint64(p.Services()),
-		StartHeight:     p.StartingHeight(),
-		Latency:         time.Since(start),
+		UserAgent:       v.UserAgent,
+		ProtocolVersion: uint32(v.ProtocolVersion), //nolint:gosec // handshake rejects versions below MinAcceptableProtocolVersion
+		Services:        uint64(v.Services),
+		StartHeight:     v.LastBlock,
+		Latency:         latency,
 	}
 
 	p.QueueMessage(wire.NewMsgGetAddr(), nil)
@@ -122,11 +154,17 @@ func (w *wireProber) Probe(ctx context.Context, addr string) (ProbeResult, error
 		select {
 		case list := <-addrs:
 			res.Addrs = append(res.Addrs, w.dialable(list)...)
+			if len(res.Addrs) > maxGossipPerProbe {
+				res.Addrs = res.Addrs[:maxGossipPerProbe]
+			}
 			// A peer's self-announcement is a single addr; a getaddr reply
-			// is a batch. Stop once the batch arrives.
+			// is a batch. Stop once the batch arrives. A one-address getaddr
+			// reply looks like a self-announcement, so it waits out addrWait.
 			if len(list) > 1 {
 				return res, nil
 			}
+		case <-gone:
+			return res, nil
 		case <-timeout:
 			return res, nil
 		case <-ctx.Done():

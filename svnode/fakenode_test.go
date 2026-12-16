@@ -28,8 +28,14 @@ type fakeNode struct {
 	feeRate  int64
 	fetch    bool
 	reject   bool
+	// hangup closes every connection right after accept, before the
+	// handshake, to test that clients notice a peer going away.
+	hangup bool
+	// protoVer, when set, is the protocol version the fake advertises.
+	protoVer uint32
 
 	mu       sync.Mutex
+	closed   bool
 	peers    []*peer.Peer
 	invs     []chainhash.Hash
 	received []chainhash.Hash
@@ -50,6 +56,7 @@ func startFakeNode(t *testing.T, opts ...func(*fakeNode)) *fakeNode {
 		_ = ln.Close()
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.closed = true
 		for _, p := range f.peers {
 			p.DisconnectWithInfo("test done")
 		}
@@ -66,10 +73,15 @@ func (f *fakeNode) accept() {
 		if err != nil {
 			return
 		}
+		if f.hangup {
+			_ = conn.Close()
+			continue
+		}
 		cfg := &peer.Config{
 			UserAgentName:          "/Bitcoin SV", // go-wire omits the leading slash
 			UserAgentVersion:       "1.1.0",
 			ChainParams:            testParams,
+			ProtocolVersion:        f.protoVer,
 			Services:               f.services,
 			TstAllowSelfConnection: true, // both ends live in one process
 			Listeners: peer.MessageListeners{
@@ -118,7 +130,13 @@ func (f *fakeNode) accept() {
 		p := peer.NewInboundPeer(ulogger.TestLogger{}, legacySettings(), cfg)
 		// Associate under the lock: AssociateConnection writes the peer's
 		// conn, which a concurrent cleanup Disconnect would otherwise race.
+		// A conn accepted after cleanup would leak a peer nobody disconnects.
 		f.mu.Lock()
+		if f.closed {
+			f.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
 		f.peers = append(f.peers, p)
 		p.AssociateConnection(conn)
 		f.mu.Unlock()

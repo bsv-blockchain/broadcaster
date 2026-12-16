@@ -7,7 +7,6 @@ package svnode
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -91,19 +90,22 @@ func userAgentVersion() string {
 // every disconnect and protocol hiccup at Info/Warn; across thousands of
 // crawler probes that is noise, so everything below Error is demoted to
 // Debug and Fatalf never exits the process.
-type zapULogger struct{ l *zap.Logger }
+//
+// It wraps a SugaredLogger so formatting happens only after the level check:
+// those disconnect lines are hot and almost always disabled.
+type zapULogger struct{ l *zap.SugaredLogger }
 
 var _ ulogger.Logger = (*zapULogger)(nil)
 
-func newULogger(l *zap.Logger) ulogger.Logger { return &zapULogger{l: l} }
+func newULogger(l *zap.Logger) ulogger.Logger { return &zapULogger{l: l.Sugar()} }
 
 func (z *zapULogger) LogLevel() int             { return ulogger.LogLevelInfo }
 func (z *zapULogger) SetLogLevel(string)        {}
-func (z *zapULogger) Debugf(f string, a ...any) { z.l.Debug(fmt.Sprintf(f, a...)) }
-func (z *zapULogger) Infof(f string, a ...any)  { z.l.Debug(fmt.Sprintf(f, a...)) }
-func (z *zapULogger) Warnf(f string, a ...any)  { z.l.Debug(fmt.Sprintf(f, a...)) }
-func (z *zapULogger) Errorf(f string, a ...any) { z.l.Warn(fmt.Sprintf(f, a...)) }
-func (z *zapULogger) Fatalf(f string, a ...any) { z.l.Error(fmt.Sprintf(f, a...)) }
+func (z *zapULogger) Debugf(f string, a ...any) { z.l.Debugf(f, a...) }
+func (z *zapULogger) Infof(f string, a ...any)  { z.l.Debugf(f, a...) }
+func (z *zapULogger) Warnf(f string, a ...any)  { z.l.Debugf(f, a...) }
+func (z *zapULogger) Errorf(f string, a ...any) { z.l.Warnf(f, a...) }
+func (z *zapULogger) Fatalf(f string, a ...any) { z.l.Errorf(f, a...) }
 
 func (z *zapULogger) New(service string, _ ...ulogger.Option) ulogger.Logger {
 	return &zapULogger{l: z.l.Named(service)}
