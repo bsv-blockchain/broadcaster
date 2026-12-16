@@ -31,6 +31,7 @@ func TestSVPeerValidate(t *testing.T) {
 		"unknown source":      func(p *SVPeer) { p.Source = "rumor" },
 		"services overflow":   func(p *SVPeer) { p.Services = math.MaxInt64 + 1 },
 		"negative failures":   func(p *SVPeer) { p.ConsecutiveFailures = -1 },
+		"failures overflow":   func(p *SVPeer) { p.ConsecutiveFailures = math.MaxInt32 + 1 },
 		"negative latency ms": func(p *SVPeer) { p.HandshakeLatencyMs = -1 },
 		"invalid utf8 UA":     func(p *SVPeer) { p.UserAgent = "/Bitcoin\xffSV/" },
 		"NUL UA":              func(p *SVPeer) { p.UserAgent = "/Bitcoin\x00SV/" },

@@ -88,6 +88,11 @@ func (p SVPeer) Validate() error {
 		return fmt.Errorf("%w: %s services %d exceed storable range", ErrInvalidSVPeer, p.Addr, p.Services)
 	case p.ConsecutiveFailures < 0 || p.HandshakeLatencyMs < 0:
 		return fmt.Errorf("%w: %s has a negative counter", ErrInvalidSVPeer, p.Addr)
+	case p.ConsecutiveFailures > math.MaxInt32:
+		// The Postgres column is INTEGER (32-bit); MongoDB and Aerospike
+		// store it widened, so Postgres is the binding constraint shared by
+		// every backend.
+		return fmt.Errorf("%w: %s consecutive failures %d exceed storable range", ErrInvalidSVPeer, p.Addr, p.ConsecutiveFailures)
 	}
 	return nil
 }

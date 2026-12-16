@@ -50,17 +50,23 @@ func (s *Store) ListSVPeers(ctx context.Context, network string) ([]store.SVPeer
 	if err != nil {
 		return nil, fmt.Errorf("query sv peers: %w", err)
 	}
-	var out []store.SVPeer
+	var (
+		out     []store.SVPeer
+		loopErr error
+	)
+loop:
 	for {
 		select {
 		case <-ctx.Done():
-			return out, ctx.Err()
+			loopErr = ctx.Err()
+			break loop
 		case rec, ok := <-rs.Results():
 			if !ok {
-				return out, nil
+				break loop
 			}
 			if rec.Err != nil {
-				return out, rec.Err
+				loopErr = fmt.Errorf("query sv peers: %w", rec.Err)
+				break loop
 			}
 			r := rec.Record
 			p := store.SVPeer{
@@ -81,10 +87,21 @@ func (s *Store) ListSVPeers(ctx context.Context, network string) ([]store.SVPeer
 			}
 		}
 	}
+	if loopErr != nil {
+		return nil, loopErr
+	}
+	return out, nil
 }
 
 func (s *Store) DeleteSVPeers(ctx context.Context, addrs []string) error {
 	for _, a := range addrs {
+		// A cancelled ctx must be checked explicitly: writePolicy derives
+		// Aerospike's TotalTimeout from ctx's deadline, and a cancelled
+		// context with no deadline set yields TotalTimeout 0, which Aerospike
+		// treats as "no timeout" rather than "already expired".
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		key, err := s.key(setSVPeers, a)
 		if err != nil {
 			return err
