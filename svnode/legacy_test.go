@@ -23,11 +23,12 @@ func TestULogger_FormatsOnlyWhenEnabled(t *testing.T) {
 	l.Debugf("%v", s)
 	l.Infof("%v", s)
 	l.Warnf("%v", s)
+	l.Errorf("%v", s)
 	if n != 0 {
 		t.Fatalf("formatted %d disabled messages", n)
 	}
 
-	l.Errorf("err %v", s) // demoted to Warn, which is enabled
+	l.Fatalf("err %v", s) // demoted to Warn, which is enabled
 	if n != 1 || logs.Len() != 1 || logs.All()[0].Message != "err x" || logs.All()[0].Level != zapcore.WarnLevel {
 		t.Fatalf("n=%d logs=%v", n, logs.All())
 	}

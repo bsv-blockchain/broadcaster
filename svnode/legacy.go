@@ -87,9 +87,11 @@ func userAgentVersion() string {
 }
 
 // zapULogger adapts zap to Teranode's ulogger. The legacy peer code logs
-// every disconnect and protocol hiccup at Info/Warn; across thousands of
-// crawler probes that is noise, so everything below Error is demoted to
-// Debug and Fatalf never exits the process.
+// every disconnect and protocol hiccup at Info/Warn/Error. Those are facts
+// about one remote peer, not about us (live testnet peers send commands it
+// does not know, e.g. sendaddrv2, and it logs each at Error); across
+// thousands of crawler probes that is noise. Everything up to Error is
+// demoted to Debug, Fatalf to Warn, and Fatalf never exits the process.
 //
 // It wraps a SugaredLogger so formatting happens only after the level check:
 // those disconnect lines are hot and almost always disabled.
@@ -104,8 +106,8 @@ func (z *zapULogger) SetLogLevel(string)        {}
 func (z *zapULogger) Debugf(f string, a ...any) { z.l.Debugf(f, a...) }
 func (z *zapULogger) Infof(f string, a ...any)  { z.l.Debugf(f, a...) }
 func (z *zapULogger) Warnf(f string, a ...any)  { z.l.Debugf(f, a...) }
-func (z *zapULogger) Errorf(f string, a ...any) { z.l.Warnf(f, a...) }
-func (z *zapULogger) Fatalf(f string, a ...any) { z.l.Errorf(f, a...) }
+func (z *zapULogger) Errorf(f string, a ...any) { z.l.Debugf(f, a...) }
+func (z *zapULogger) Fatalf(f string, a ...any) { z.l.Warnf(f, a...) }
 
 func (z *zapULogger) New(service string, _ ...ulogger.Option) ulogger.Logger {
 	return &zapULogger{l: z.l.Named(service)}
