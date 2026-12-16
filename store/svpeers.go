@@ -36,7 +36,9 @@ const (
 // by every propagation pod's relay pool. Keyed by Addr (ip:port, or host:port
 // for a static peer); Network is a filter attribute, matching the
 // DatahubEndpoint and PeerPolicy pattern. Handshake facts describe the last
-// successful handshake. Upserts are full replaces.
+// successful handshake. Upserts are full replaces. Rows are keyed by Addr
+// alone (like the datahub registry), so the same address on two networks is
+// one row: a store must not be shared across networks.
 type SVPeer struct {
 	Addr    string
 	Network string
