@@ -50,7 +50,10 @@ func applyProbe(p store.SVPeer, res ProbeResult, err error, now time.Time, pol c
 	// Validate, and judge compatibility on what is actually stored.
 	p.UserAgent = store.SanitizeUserAgent(res.UserAgent)
 	p.ProtocolVersion = res.ProtocolVersion
-	p.Services = res.Services
+	// Real service flags are low bits. The top bit is attacker-controlled
+	// and would make Validate refuse the row (backends store Services
+	// signed) on every reprobe, so it is masked off.
+	p.Services = res.Services &^ (1 << 63)
 	p.StartHeight = res.StartHeight
 	p.HandshakeLatencyMs = res.Latency.Milliseconds()
 	if compatible(p.Services, p.UserAgent) {

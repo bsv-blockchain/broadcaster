@@ -74,6 +74,21 @@ func TestApplyProbe_SanitizesUserAgent(t *testing.T) {
 	}
 }
 
+// Services also comes off the unauthenticated version message; a top bit
+// set would exceed what backends can store, so it is masked off.
+func TestApplyProbe_MasksTopServiceBit(t *testing.T) {
+	now := time.Now()
+	p := newPeer("8.8.8.8:8333", "mainnet", store.SVPeerSourceGossip, now)
+	res := ProbeResult{UserAgent: "/Bitcoin SV:1.1.0/", Services: uint64(wire.SFNodeNetwork) | 1<<63}
+	got := applyProbe(p, res, nil, now, testPolicy)
+	if got.Services != uint64(wire.SFNodeNetwork) || got.State != store.SVPeerStateReachable {
+		t.Fatalf("top service bit not masked: %+v", got)
+	}
+	if err := got.Validate(); err != nil {
+		t.Fatalf("masked row fails Validate: %v", err)
+	}
+}
+
 func TestApplyProbe_FailureBacksOff(t *testing.T) {
 	now := time.Now()
 	p := newPeer("8.8.8.8:8333", "mainnet", store.SVPeerSourceGossip, now)
