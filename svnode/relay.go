@@ -47,6 +47,11 @@ type RelayPool struct {
 	dial     dialFunc
 	cache    *txCache
 	queue    chan [][]byte
+	// queuedBytes is the raw size of the batches in queue. The queue and the
+	// cache hold the same txs and both live in the memory-constrained
+	// propagation pod, so the queue shares the cache's byte budget
+	// (CacheMaxBytes) rather than growing a config key of its own.
+	queuedBytes atomic.Int64
 	// rnd is only used under mu.
 	rnd *rand.Rand
 
@@ -67,6 +72,9 @@ type RelayPool struct {
 	candidates   []store.SVPeer
 	candidatesAt time.Time
 	lastNoPeers  time.Time
+	// staticFallback is set while sv_peers has no reachable rows and the
+	// pool picks from StaticPeers, so that is logged once per episode.
+	staticFallback bool
 
 	// wg counts every goroutine the pool starts. Adds from outside a counted
 	// goroutine happen under mu after checking stopped, and shutdown closes
@@ -80,8 +88,12 @@ type relayConn struct {
 	addr string
 	peer *peer.Peer
 	invs chan []*wire.InvVect
-	// done closes once the peer has fully disconnected.
-	done      chan struct{}
+	// done closes once the peer has fully disconnected and the watcher has
+	// unregistered it and set its cooldown.
+	done chan struct{}
+	// dead is set under RelayPool.mu by the watcher, so registration can't
+	// add a connection the watcher has already cleaned up after.
+	dead      bool
 	feeFilter atomic.Int64
 	rejects   atomic.Int64
 }
@@ -113,13 +125,35 @@ func newRelayPool(cfg config.SVNodesConfig, network string, params *chaincfg.Par
 func (r *RelayPool) Name() string { return "sv-relay" }
 
 // Relay queues the raw bytes of Teranode-accepted txs for announcement. It
-// never blocks: a full queue drops the batch.
+// never blocks: a full queue, a batch that would take the queued bytes past
+// CacheMaxBytes, or a stopped pool drops the batch. The slices are retained
+// until announced, so callers must not reuse them.
 func (r *RelayPool) Relay(rawTxs [][]byte) {
+	drop := func() { metrics.SVRelayTxsTotal.WithLabelValues("dropped_queue").Add(float64(len(rawTxs))) }
+	if r.isStopped() {
+		drop()
+		return
+	}
+	n := batchBytes(rawTxs)
+	if r.queuedBytes.Add(n) > int64(r.cfg.Relay.CacheMaxBytes) {
+		r.queuedBytes.Add(-n)
+		drop()
+		return
+	}
 	select {
 	case r.queue <- rawTxs:
 	default:
-		metrics.SVRelayTxsTotal.WithLabelValues("dropped_queue").Add(float64(len(rawTxs)))
+		r.queuedBytes.Add(-n)
+		drop()
 	}
+}
+
+func batchBytes(rawTxs [][]byte) int64 {
+	var n int64
+	for _, raw := range rawTxs {
+		n += int64(len(raw))
+	}
+	return n
 }
 
 func (r *RelayPool) Start(ctx context.Context) error {
@@ -225,6 +259,7 @@ func (r *RelayPool) announceLoop(ctx context.Context) {
 		case <-r.stopped:
 			return
 		case raws := <-r.queue:
+			r.queuedBytes.Add(-batchBytes(raws))
 			r.announce(raws)
 		}
 	}
@@ -268,14 +303,14 @@ func (r *RelayPool) announce(raws [][]byte) {
 		}
 		select {
 		case c.invs <- invs:
-			metrics.SVRelayTxsTotal.WithLabelValues("announced").Add(float64(len(invs)))
 		default:
 			metrics.SVRelayTxsTotal.WithLabelValues("dropped_peer_queue").Add(float64(len(invs)))
 		}
 	}
 }
 
-// serve answers getdata from the cache; anything else is notfound.
+// serve answers getdata from the cache; anything else is notfound. It runs
+// on the peer's read goroutine, doing O(len(InvList)) cache lookups.
 func (r *RelayPool) serve(p *peer.Peer, m *wire.MsgGetData) {
 	nf := wire.NewMsgNotFound()
 	for _, iv := range m.InvList {
@@ -322,6 +357,15 @@ func (r *RelayPool) maintain(ctx context.Context) {
 		}
 	}
 	picks := pickCandidates(r.candidates, r.cfg.StaticPeers, skip, want, r.rnd)
+	reachable := false
+	for _, c := range r.candidates {
+		if c.State == store.SVPeerStateReachable {
+			reachable = true
+			break
+		}
+	}
+	logFallback := !reachable && len(r.cfg.StaticPeers) > 0 && !r.staticFallback
+	r.staticFallback = !reachable && len(r.cfg.StaticPeers) > 0
 	for _, a := range picks {
 		r.pending[a] = true
 	}
@@ -333,6 +377,9 @@ func (r *RelayPool) maintain(ctx context.Context) {
 	r.wg.Add(len(picks))
 	r.mu.Unlock()
 
+	if logFallback {
+		r.logger.Info("sv_peers has no reachable SV nodes; relaying to static peers", zap.String("network", r.network))
+	}
 	if noPeers {
 		r.logger.Warn("no reachable SV peers to relay to", zap.String("network", r.network))
 	}
@@ -346,7 +393,7 @@ func (r *RelayPool) maintain(ctx context.Context) {
 
 func (r *RelayPool) reloadCandidates(ctx context.Context) {
 	r.mu.Lock()
-	fresh := time.Since(r.candidatesAt) < r.reloadEvery && len(r.candidates) > 0
+	fresh := time.Since(r.candidatesAt) < r.reloadEvery
 	r.mu.Unlock()
 	if fresh {
 		return
@@ -354,13 +401,16 @@ func (r *RelayPool) reloadCandidates(ctx context.Context) {
 	lctx, cancel := context.WithTimeout(ctx, storeOpTimeout)
 	defer cancel()
 	rows, err := r.store.ListSVPeers(lctx, r.network)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// A failed read also restarts the clock, so a store outage is retried
+	// every reloadEvery rather than on every maintain tick.
+	r.candidatesAt = time.Now()
 	if err != nil {
 		r.logger.Debug("sv relay: reading sv_peers failed", zap.Error(err))
 		return
 	}
-	r.mu.Lock()
-	r.candidates, r.candidatesAt = rows, time.Now()
-	r.mu.Unlock()
+	r.candidates = rows
 }
 
 // connect dials addr, handshakes and registers the connection. It runs on a
@@ -372,7 +422,20 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 		r.mu.Unlock()
 	}()
 	dctx, cancel := context.WithTimeout(ctx, relayDialTimeout)
+	// Stopping cancels the dial, so a Stop without a ctx cancel does not
+	// wait out relayDialTimeout.
+	dialed := make(chan struct{})
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		select {
+		case <-r.stopped:
+			cancel()
+		case <-dialed:
+		}
+	}()
 	conn, err := r.dial(dctx, "tcp", addr)
+	close(dialed)
 	cancel()
 	if err != nil {
 		r.coolDown(addr, relayCooldown)
@@ -403,19 +466,22 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 	// The watcher closes done when the peer goes away for any reason
 	// (remote hangup, failed negotiation, our own disconnect), so a peer
 	// that drops during the handshake fails fast instead of waiting out
-	// relayHandshakeTimeout. It also unregisters a live connection.
+	// relayHandshakeTimeout. It also unregisters a live connection. The
+	// cooldown is in place before done closes and before connect clears
+	// pending, so maintain never sees the address as free to redial.
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		p.WaitForDisconnect()
-		close(c.done)
 		r.mu.Lock()
+		c.dead = true
 		if r.conns[addr] == c {
 			delete(r.conns, addr)
 			metrics.SVRelayConnected.Set(float64(len(r.conns)))
 		}
+		r.coolDownLocked(addr, relayCooldown)
 		r.mu.Unlock()
-		r.coolDown(addr, relayCooldown)
+		close(c.done)
 	}()
 
 	timer := time.NewTimer(relayHandshakeTimeout)
@@ -426,12 +492,15 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 		return
 	case <-timer.C:
 		p.DisconnectWithInfo("handshake timeout")
+		<-c.done
 		return
 	case <-ctx.Done():
 		p.DisconnectWithInfo("shutting down")
+		<-c.done
 		return
 	case <-r.stopped:
 		p.DisconnectWithInfo("shutting down")
+		<-c.done
 		return
 	}
 
@@ -439,14 +508,13 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 	if r.isStopped() {
 		r.mu.Unlock()
 		p.DisconnectWithInfo("shutting down")
+		<-c.done
 		return
 	}
-	select {
-	case <-c.done:
+	if c.dead {
 		// Died between verack and here; the watcher has already run.
 		r.mu.Unlock()
 		return
-	default:
 	}
 	r.conns[addr] = c
 	metrics.SVRelayConnected.Set(float64(len(r.conns)))
@@ -459,14 +527,49 @@ func (r *RelayPool) connect(ctx context.Context, addr string) {
 		for {
 			select {
 			case invs := <-c.invs:
-				for _, iv := range invs {
-					p.QueueInventory(iv)
+				if !c.send(invs) {
+					return
 				}
 			case <-c.done:
 				return
 			}
 		}
 	}()
+}
+
+// send writes one batch of invs and waits until the peer's writer has put
+// them on the wire. It bypasses QueueInventory and the trickle on purpose:
+// the legacy peer's invSendQueue and pendingMsgs are unbounded lists, so a
+// slow peer would let them grow without limit. Waiting here keeps at most
+// one batch inside the legacy peer, so a slow peer backs up c.invs instead,
+// and a full c.invs drops batches (dropped_peer_queue). It reports false once
+// the peer is gone.
+func (c *relayConn) send(invs []*wire.InvVect) bool {
+	for len(invs) > 0 {
+		n := min(len(invs), wire.MaxInvPerMsg)
+		msg := wire.NewMsgInvSizeHint(uint(n))
+		for _, iv := range invs[:n] {
+			// Mark it known so the peer's own inv of this tx is not echoed
+			// back by anything that does consult known inventory.
+			c.peer.AddKnownInventory(iv)
+			_ = msg.AddInvVect(iv)
+		}
+		invs = invs[n:]
+		// Buffered: QueueMessage signals a disconnected peer from its own
+		// goroutine, which must not block once we have stopped listening.
+		sent := make(chan struct{}, 1)
+		c.peer.QueueMessage(msg, sent)
+		select {
+		case <-sent:
+		case <-c.done:
+			return false
+		}
+		if !c.peer.Connected() {
+			return false
+		}
+		metrics.SVRelayTxsTotal.WithLabelValues("announced").Add(float64(n))
+	}
+	return true
 }
 
 // rotate drops the connection with the most rejects, if any, so the pool
@@ -489,10 +592,13 @@ func (r *RelayPool) rotate() {
 // wins, so the 5-minute cooldown set on disconnect does not shorten the
 // 30-minute one rotate already set.
 func (r *RelayPool) coolDown(addr string, d time.Duration) {
-	until := time.Now().Add(d)
 	r.mu.Lock()
-	if until.After(r.cooldown[addr]) {
+	r.coolDownLocked(addr, d)
+	r.mu.Unlock()
+}
+
+func (r *RelayPool) coolDownLocked(addr string, d time.Duration) {
+	if until := time.Now().Add(d); until.After(r.cooldown[addr]) {
 		r.cooldown[addr] = until
 	}
-	r.mu.Unlock()
 }
