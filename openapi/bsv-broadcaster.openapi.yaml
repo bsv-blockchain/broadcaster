@@ -156,6 +156,40 @@ paths:
         `maxtxsigopscountspolicy` of `4294967295` means unlimited (the BSV
         post-Genesis default), matching the ARC convention. Also served at
         `/v1/policy`. Always returns 200.
+
+        The `upstream` section is a BSV Broadcaster extension that ARC clients
+        ignore. It does not change what intake enforces. `upstream.nodes`
+        lists the policy that each upstream Teranode advertises.
+        `upstream.minerQuorum.miningFee` is the lowest fee rate that the
+        miners of `thresholdPercent` of the last `windowBlocks` blocks accept
+        (both are in the response; 51% and 100 by default): pay it for the
+        best chance of inclusion in the next block at the lowest fee. Block
+        miners come from the upstream Teranode `GET /lastblocks` endpoint,
+        read at most once per `blocks_refresh_ms`, and the section is rebuilt
+        on the observed-policy refresh interval (`updatedAt`) rather than on
+        each request. `basis` says how far to trust the rate:
+
+        - `blocks`: miners linked to a node policy mined enough blocks, and
+          the rate is accepted by miners of at least `thresholdPercent` of
+          the window.
+        - `nodes`: too few blocks link to a known node policy, so the rate is
+          accepted by `thresholdPercent` of the upstream nodes instead. This
+          is not proof of inclusion.
+        - `unavailable`: no upstream node advertised a policy under the fee
+          ceiling; use `policy.miningFee`.
+
+        A miner is linked to a node when its coinbase tag (for example
+        `/TAAL/` gives `taal`) equals the owner label of the node URL host
+        (`teranode-eu-1.taal.com` gives `taal`), or when the node URL host is
+        one of the `hosts` of a `validator.miner_quorum.miners` entry, or a
+        subdomain of one. Node announcements are unauthenticated, so the rate
+        never exceeds `feeCeiling`: a node advertising more is listed but not
+        counted (`nodesAboveCeiling`). The rate is never below
+        `policy.miningFee`, the rate intake enforces, and is raised to it when
+        the upstream rate is lower, even above `feeCeiling`. Blocks whose
+        miner has no linked node count against the threshold. `upstream` is
+        absent until
+        the first snapshot after start-up, and when the operator disables it.
       responses:
         "200":
           description: Current transaction policy.
@@ -173,6 +207,45 @@ paths:
                   maxtxsigopscountspolicy: 4294967295
                   standardFormatSupported: false
                 timestamp: "2026-08-07T12:00:00Z"
+                upstream:
+                  updatedAt: "2026-08-07T11:59:45Z"
+                  nodes:
+                    - url: https://teranode-1.example-miner.com/api/v1
+                      source: discovered
+                      lastSeen: "2026-08-07T11:59:40Z"
+                      miner: /ExampleMiner/
+                      miningFee:
+                        satoshis: 50
+                        bytes: 1000
+                      maxtxsizepolicy: 10485760
+                      maxscriptsizepolicy: 500000
+                  minerQuorum:
+                    miningFee:
+                      satoshis: 50
+                      bytes: 1000
+                    basis: blocks
+                    thresholdPercent: 51
+                    windowBlocks: 100
+                    blocksObserved: 100
+                    tipHeight: 958779
+                    attributedBlocks: 64
+                    coveredBlocks: 55
+                    nodesCovered: 3
+                    nodesTotal: 5
+                    feeCeiling:
+                      satoshis: 1000
+                      bytes: 1000
+                    nodesAboveCeiling: 0
+                    miners:
+                      - miner: /ExampleMiner/
+                        blocks: 55
+                        miningFee:
+                          satoshis: 50
+                          bytes: 1000
+                        nodes:
+                          - https://teranode-1.example-miner.com/api/v1
+                      - miner: unknown
+                        blocks: 36
 
   /v1/policy:
     get:
@@ -1731,9 +1804,145 @@ components:
           format: date-time
           description: Policy timestamp (RFC 3339).
           example: "2026-08-07T12:00:00Z"
+        upstream:
+          $ref: "#/components/schemas/UpstreamPolicy"
       required:
         - policy
         - timestamp
+
+    UpstreamPolicy:
+      type: object
+      description: >-
+        BSV Broadcaster extension. The policy of each upstream Teranode, and
+        the fee rate that a quorum of recent block miners accepts. Advisory:
+        intake enforces `policy`, not this.
+      properties:
+        updatedAt:
+          type: string
+          format: date-time
+          description: When this snapshot was built.
+        nodes:
+          type: array
+          description: Upstream Teranodes with a fresh advertised policy, sorted by URL.
+          items:
+            $ref: "#/components/schemas/UpstreamNodePolicy"
+        minerQuorum:
+          $ref: "#/components/schemas/MinerQuorum"
+      required:
+        - updatedAt
+        - nodes
+        - minerQuorum
+
+    UpstreamNodePolicy:
+      type: object
+      properties:
+        url:
+          type: string
+        source:
+          type: string
+          enum: [configured, discovered]
+        lastSeen:
+          type: string
+          format: date-time
+          description: >-
+            When the node last announced this policy in node_status. A node is
+            listed only while that is within observed_fee_ttl_ms.
+        miner:
+          type: string
+          description: Coinbase miner tag linked to this node. Absent when no recent miner links to it.
+        miningFee:
+          $ref: "#/components/schemas/FeeAmount"
+        maxtxsizepolicy:
+          type: integer
+          format: int64
+        maxscriptsizepolicy:
+          type: integer
+          format: int64
+        maxtxsigopscountspolicy:
+          type: integer
+          format: int64
+      required:
+        - url
+        - source
+        - lastSeen
+        - miningFee
+
+    MinerQuorum:
+      type: object
+      properties:
+        miningFee:
+          $ref: "#/components/schemas/FeeAmount"
+        basis:
+          type: string
+          enum: [blocks, nodes, unavailable]
+          description: How miningFee was derived. Absent miningFee when unavailable.
+        thresholdPercent:
+          type: integer
+          example: 51
+        windowBlocks:
+          type: integer
+          example: 100
+        blocksObserved:
+          type: integer
+          description: Blocks actually read from upstream (0 when none answered).
+        tipHeight:
+          type: integer
+          format: int64
+        attributedBlocks:
+          type: integer
+          description: Observed blocks whose miner links to an upstream node policy.
+        coveredBlocks:
+          type: integer
+          description: Observed blocks whose miner accepts miningFee.
+        nodesCovered:
+          type: integer
+          description: Upstream nodes that accept miningFee.
+        nodesTotal:
+          type: integer
+          description: Upstream nodes whose policy the quorum counts (at or under feeCeiling).
+        feeCeiling:
+          $ref: "#/components/schemas/FeeAmount"
+        nodesAboveCeiling:
+          type: integer
+          description: >-
+            Listed upstream nodes that advertise more than feeCeiling. Node
+            announcements are unauthenticated, so their rates are not counted
+            and miningFee never exceeds feeCeiling, unless policy.miningFee
+            (the floor under miningFee) is higher.
+        miners:
+          type: array
+          description: Each miner in the window, most blocks first.
+          items:
+            $ref: "#/components/schemas/MinerShare"
+      required:
+        - basis
+        - thresholdPercent
+        - windowBlocks
+        - blocksObserved
+        - attributedBlocks
+        - coveredBlocks
+        - nodesCovered
+        - nodesTotal
+        - nodesAboveCeiling
+        - miners
+
+    MinerShare:
+      type: object
+      properties:
+        miner:
+          type: string
+          description: Coinbase miner tag, or "unknown" for untagged blocks.
+        blocks:
+          type: integer
+        miningFee:
+          $ref: "#/components/schemas/FeeAmount"
+        nodes:
+          type: array
+          items:
+            type: string
+      required:
+        - miner
+        - blocks
 
     ErrorResponse:
       type: object

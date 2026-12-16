@@ -94,3 +94,68 @@ func TestPolicyConfigEnvOverrides(t *testing.T) {
 		t.Errorf("ObservedFeeRefreshMs = %d, want 5000", v.ObservedFeeRefreshMs)
 	}
 }
+
+// TestMinerQuorumConfig loads the miner_quorum block from YAML through the
+// real defaults, so the nested list of miner mappings is known to decode.
+func TestMinerQuorumConfig(t *testing.T) {
+	v := loadValidatorDefaults(t)
+	mq := v.MinerQuorum
+	if mq.Disabled || mq.WindowBlocks != DefaultMinerQuorumWindowBlocks ||
+		mq.ThresholdPercent != DefaultMinerQuorumThresholdPercent ||
+		mq.BlocksRefreshMs != DefaultMinerQuorumBlocksRefreshMs || len(mq.Miners) != 0 ||
+		mq.MaxFeePerKB != DefaultMinerQuorumMaxFeePerKB {
+		t.Errorf("miner_quorum defaults = %+v", mq)
+	}
+
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	setDefaults()
+	viper.SetConfigType("yaml")
+	yaml := `
+validator:
+  miner_quorum:
+    window_blocks: 50
+    threshold_percent: 67
+    miners:
+      - name: "/ExampleMiner/"
+        hosts: ["teranode.example.com", "tn2.example.net"]
+`
+	if err := viper.ReadConfig(strings.NewReader(yaml)); err != nil {
+		t.Fatalf("read yaml: %v", err)
+	}
+	var cfg Config
+	if err := viper.Unmarshal(&cfg); err != nil {
+		t.Fatalf("unmarshal config: %v", err)
+	}
+	mq = cfg.Validator.MinerQuorum
+	if mq.WindowBlocks != 50 || mq.ThresholdPercent != 67 || mq.BlocksRefreshMs != DefaultMinerQuorumBlocksRefreshMs {
+		t.Errorf("miner_quorum = %+v", mq)
+	}
+	if len(mq.Miners) != 1 || mq.Miners[0].Name != "/ExampleMiner/" ||
+		len(mq.Miners[0].Hosts) != 2 || mq.Miners[0].Hosts[1] != "tn2.example.net" {
+		t.Errorf("miner_quorum.miners = %+v", mq.Miners)
+	}
+}
+
+func TestValidateMinerQuorum(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mq   MinerQuorumConfig
+		ok   bool
+	}{
+		{"defaults", MinerQuorumConfig{}, true},
+		{"max window", MinerQuorumConfig{WindowBlocks: MaxMinerQuorumWindowBlocks}, true},
+		{"window too large", MinerQuorumConfig{WindowBlocks: MaxMinerQuorumWindowBlocks + 1}, false},
+		{"threshold over 100", MinerQuorumConfig{ThresholdPercent: 101}, false},
+		{"bare host", MinerQuorumConfig{Miners: []MinerNodeMapping{{Name: "TAAL", Hosts: []string{"taal.com"}}}}, true},
+		{"url not host", MinerQuorumConfig{Miners: []MinerNodeMapping{{Name: "TAAL", Hosts: []string{"https://taal.com/api"}}}}, false},
+		{"host with port", MinerQuorumConfig{Miners: []MinerNodeMapping{{Name: "TAAL", Hosts: []string{"taal.com:8090"}}}}, false},
+		{"no name", MinerQuorumConfig{Miners: []MinerNodeMapping{{Hosts: []string{"taal.com"}}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateMinerQuorum(tc.mq); (err == nil) != tc.ok {
+				t.Errorf("validateMinerQuorum(%+v) = %v, want ok=%v", tc.mq, err, tc.ok)
+			}
+		})
+	}
+}

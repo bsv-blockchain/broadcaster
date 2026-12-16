@@ -1556,6 +1556,66 @@ type ValidatorConfig struct {
 	// has NOT pinned; a pinned dimension is left alone.
 	// 0 => DefaultValidatorObservedFeeRefreshMs.
 	ObservedFeeRefreshMs uint64 `mapstructure:"observed_fee_refresh_ms"`
+
+	// MinerQuorum configures the advisory upstream section of GET /policy:
+	// the per-node policies of every upstream Teranode, and the lowest fee
+	// rate that the miners of a threshold share of recent blocks accept. It
+	// never changes what intake enforces.
+	MinerQuorum MinerQuorumConfig `mapstructure:"miner_quorum"`
+}
+
+// MinerQuorumConfig tunes the miner-quorum fee rate in GET /policy.
+//
+// The api-server reads the last WindowBlocks blocks, with the coinbase miner
+// tag of each, from the GET /lastblocks endpoint of its upstream Teranodes. It
+// links each miner to the upstream nodes that the miner operates, then reports
+// the lowest fee rate accepted by the miners of ThresholdPercent of those
+// blocks. The link is a heuristic (the miner tag equals the owner label of
+// the node URL host) unless the operator states it in Miners. Only Miners is
+// trusted: node announcements are unauthenticated.
+type MinerQuorumConfig struct {
+	// Disabled removes the upstream section from GET /policy and stops the
+	// lastblocks reads. Default false.
+	Disabled bool `mapstructure:"disabled"`
+
+	// WindowBlocks is the number of recent blocks that define "the miners".
+	// 0 => DefaultMinerQuorumWindowBlocks.
+	WindowBlocks int `mapstructure:"window_blocks"`
+
+	// ThresholdPercent is the share of the window (in whole percent) that
+	// the selected fee rate must cover. 0 => DefaultMinerQuorumThresholdPercent.
+	ThresholdPercent int `mapstructure:"threshold_percent"`
+
+	// BlocksRefreshMs is the minimum time between two lastblocks reads.
+	// Blocks arrive about every 10 minutes, so the default is 1 minute.
+	// 0 => DefaultMinerQuorumBlocksRefreshMs.
+	BlocksRefreshMs uint64 `mapstructure:"blocks_refresh_ms"`
+
+	// Miners states which upstream nodes a miner operates, for a miner whose
+	// tag does not appear in its node URLs. Each entry adds to the automatic
+	// match; it does not replace it.
+	Miners []MinerNodeMapping `mapstructure:"miners"`
+
+	// MaxFeePerKB is the highest advertised rate, in satoshis per 1000 bytes,
+	// that the quorum takes into account. A node advertising more is still
+	// listed, but neither counts toward a miner's rate nor toward the node
+	// fallback. Node announcements are unauthenticated, so without a ceiling
+	// one announcement could raise the recommended rate without bound.
+	// 0 => DefaultMinerQuorumMaxFeePerKB.
+	MaxFeePerKB uint64 `mapstructure:"max_fee_per_kb"`
+}
+
+// MinerNodeMapping links one miner tag to the upstream nodes it operates.
+type MinerNodeMapping struct {
+	// Name is the coinbase miner tag, for example "TAAL" or "/TAAL/". The
+	// match ignores case, slashes and a domain suffix such as ".com".
+	Name string `mapstructure:"name"`
+	// Hosts lists host names. An upstream node whose datahub URL host equals
+	// one of them, or is a subdomain of one (case-insensitive), belongs to
+	// this miner: "taal.com" covers "teranode-eu-1.taal.com" but not
+	// "taal.com.example.net". The match is on the parsed host only, never on
+	// the rest of the URL.
+	Hosts []string `mapstructure:"hosts"`
 }
 
 // DefaultValidatorMinFeePerKB is the production fee floor in satoshis
@@ -1597,6 +1657,22 @@ const (
 	// DefaultValidatorObservedFeeRefreshMs is how often (30 s) the api-server
 	// recomputes the network-minimum fee and updates the intake validator.
 	DefaultValidatorObservedFeeRefreshMs = 30000
+	// DefaultMinerQuorumWindowBlocks is the number of recent blocks (100)
+	// whose miners define the miner-quorum fee rate.
+	DefaultMinerQuorumWindowBlocks = 100
+	// DefaultMinerQuorumThresholdPercent is the share of the window (51%)
+	// that the miner-quorum fee rate must cover.
+	DefaultMinerQuorumThresholdPercent = 51
+	// DefaultMinerQuorumBlocksRefreshMs is the minimum time (1 min) between
+	// two reads of the upstream lastblocks endpoint.
+	DefaultMinerQuorumBlocksRefreshMs = 60000
+	// DefaultMinerQuorumMaxFeePerKB is the highest advertised rate (1000
+	// sat/kB, 1 sat/byte) that the miner quorum takes into account.
+	DefaultMinerQuorumMaxFeePerKB = 1000
+	// MaxMinerQuorumWindowBlocks bounds window_blocks. The window is read in
+	// one lastblocks request whose body is capped, and a far larger window
+	// would fail every read.
+	MaxMinerQuorumWindowBlocks = 1000
 	// DefaultEndpointHealthDiscoveredTTLMs is how long (1h) a peer-discovered
 	// datahub URL stays listed after its last node_status announcement.
 	DefaultEndpointHealthDiscoveredTTLMs = 3600000
@@ -2032,6 +2108,11 @@ func setDefaults() {
 	viper.SetDefault("validator.standard_format_supported", false)
 	viper.SetDefault("validator.observed_fee_ttl_ms", DefaultValidatorObservedFeeTTLMs)
 	viper.SetDefault("validator.observed_fee_refresh_ms", DefaultValidatorObservedFeeRefreshMs)
+	viper.SetDefault("validator.miner_quorum.disabled", false)
+	viper.SetDefault("validator.miner_quorum.window_blocks", DefaultMinerQuorumWindowBlocks)
+	viper.SetDefault("validator.miner_quorum.threshold_percent", DefaultMinerQuorumThresholdPercent)
+	viper.SetDefault("validator.miner_quorum.blocks_refresh_ms", DefaultMinerQuorumBlocksRefreshMs)
+	viper.SetDefault("validator.miner_quorum.max_fee_per_kb", DefaultMinerQuorumMaxFeePerKB)
 }
 
 // validateMerkleService checks the merkle_service block. Every entry of
@@ -2475,6 +2556,31 @@ const minRetentionDays = 7
 // overflow into a tiny or negative value.
 const maxRetentionDays = 36500
 
+// validateMinerQuorum bounds the advisory miner-quorum settings: a window
+// larger than one lastblocks read can carry, a threshold outside 0-100, and a
+// miners entry whose hosts are not bare host names.
+func validateMinerQuorum(mq MinerQuorumConfig) error {
+	if mq.WindowBlocks < 0 || mq.WindowBlocks > MaxMinerQuorumWindowBlocks {
+		return fmt.Errorf("validator.miner_quorum.window_blocks must be between 0 and %d, got %d",
+			MaxMinerQuorumWindowBlocks, mq.WindowBlocks)
+	}
+	if mq.ThresholdPercent < 0 || mq.ThresholdPercent > 100 {
+		return fmt.Errorf("validator.miner_quorum.threshold_percent must be between 0 and 100, got %d", mq.ThresholdPercent)
+	}
+	for i, m := range mq.Miners {
+		if strings.TrimSpace(m.Name) == "" {
+			return fmt.Errorf("validator.miner_quorum.miners[%d].name is required", i)
+		}
+		for _, h := range m.Hosts {
+			h = strings.TrimSpace(h)
+			if h == "" || strings.ContainsAny(h, "/:@?# ") {
+				return fmt.Errorf("validator.miner_quorum.miners[%d].hosts: %q must be a bare host name (no scheme, port or path)", i, h)
+			}
+		}
+	}
+	return nil
+}
+
 // validateRetention checks every tier's retention_days. It applies whether
 // or not rate limiting is enabled: retention follows the caller's tier
 // (anonymous when auth is off) either way.
@@ -2527,6 +2633,9 @@ func validateAccessControl(cfg *Config) error {
 		return err
 	}
 	if err := validateUsage(cfg); err != nil {
+		return err
+	}
+	if err := validateMinerQuorum(cfg.Validator.MinerQuorum); err != nil {
 		return err
 	}
 	if err := validateRetention(cfg.RateLimit); err != nil {
