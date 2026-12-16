@@ -37,8 +37,8 @@ All metric names start with `bsv_broadcaster_` so they live in their own namespa
 | DLQ growth | `rate(bsv_broadcaster_kafka_messages_total{op="dlq"}[5m])` | `> 0` |
 | Network retry budget exhausted | `rate(bsv_broadcaster_propagation_requeue_exhausted_total[5m])` | `> 0` |
 | Merkle registration retry budget exhausted | `rate(bsv_broadcaster_propagation_merkle_retry_exhausted_total[5m])` | `> 0` |
-| SV relay has no outbound connections | `max(bsv_broadcaster_sv_relay_connected)` | `== 0 for 15m` on mainnet/testnet only — best-effort, Teranode propagation is unaffected; Teranode-only networks (`teratestnet`, `tstn`) have no SV peers and would fire this forever |
-| SV relay queue dropping batches | `rate(bsv_broadcaster_sv_relay_txs_total{outcome="dropped_queue"}[5m])` | `> 0` (raise `sv_nodes.relay.queue_size` or add `relay.peers`) |
+| SV relay has no outbound connections | `max by (namespace) (bsv_broadcaster_sv_relay_connected)` | `== 0 for 15m` on mainnet/testnet only — one series per deployment, firing only when none of its propagation pods holds a connection; best-effort, Teranode propagation is unaffected; Teranode-only networks (`teratestnet`, `tstn`) have no SV peers and would fire this forever. While it fires, accepted txs count as `outcome="dropped_no_peers"` |
+| SV relay queue dropping batches | `sum by (namespace) (rate(bsv_broadcaster_sv_relay_txs_total{outcome="dropped_queue"}[5m]))` | `> 0 for 5m` (raise `sv_nodes.relay.queue_size` or add `relay.peers`). Rollouts don't trip it: a stopping pool counts its drops as `outcome="stopped"`, and a pod with no connections as `dropped_no_peers` |
 
 Merkle `/watch` failures increment `bsv_broadcaster_propagation_retry_total{stage="merkle"}` and `bsv_broadcaster_propagation_merkle_register_failures_total`. They do not increment `bsv_broadcaster_propagation_retry_total{stage="network"}` or `bsv_broadcaster_propagation_requeue_exhausted_total`. See [propagation retry domains](../docs/propagation-retry-domains.md).
 

@@ -71,9 +71,9 @@ sv_nodes:
 | `crawler.prune_after_hours` | How long a stale `unreachable`/`incompatible` row is kept before it is deleted: for `unreachable`, time since its last success (or first sighting, if it never succeeded); for `incompatible`, time since first sighting (its handshake succeeds, so last-success keeps refreshing). Static peers are never pruned. | `168` (7 d) |
 | `crawler.max_tracked` | Cap on total rows in `sv_peers`; the oldest non-reachable, non-static rows are evicted first once over the cap. | `5000` |
 | `relay.peers` | Outbound SV connections held per propagation pod. `0` disables relay entirely (tracking keeps running). | `8` |
-| `relay.queue_size` | Accepted-tx batches buffered for relay; a full queue drops the batch. | `1000` |
+| `relay.queue_size` | Accepted-tx batches buffered for relay; a full queue drops the batch. While the pod holds no SV connection nothing is queued at all (outcome `dropped_no_peers`). | `1000` |
 | `relay.cache_ttl_seconds` | How long a relayed transaction's bytes stay available to answer `getdata`. | `120` (2 m) |
-| `relay.cache_max_bytes` | Memory cap for the `getdata` cache, resident in the propagation pod; the relay queue shares this same byte budget. A transaction bigger than the whole cache is never announced. Size the pod's memory limit with this in mind. | `67108864` (64 MiB) |
+| `relay.cache_max_bytes` | Byte cap, in raw transaction bytes, applied separately to the relay queue and to the `getdata` cache: two independent caps of the same size, both resident in the propagation pod. Worst case the pool holds about 2× this in raw bytes, plus the decoded `wire.MsgTx` overhead of the cached copies (several times the wire size for small transactions). A transaction bigger than the whole cache is never announced. Size the propagation pod's memory limit for that worst case, or lower this key — `deploy/propagation.yaml` sets 16 MiB to fit its 256Mi limit. | `67108864` (64 MiB) |
 
 Every key is overridable with a `BSV_BROADCASTER_SV_NODES_*` environment
 variable (the legacy `ARCADE_` prefix also works), e.g.:
@@ -99,7 +99,9 @@ egress rule in your deployment's network policy (e.g. a flux-managed
 ## Observability
 
 `GET /health` reports an `sv_nodes` block: whether the feature is enabled and
-tracked-peer counts by crawl state, read from the shared `sv_peers` table.
+tracked-peer counts by crawl state, read from the shared `sv_peers` table at
+most every 30 seconds per api-server pod (the table changes slowly and each
+read is a full scan).
 Relay connections live in propagation pods, not api-server, so they are not
 part of this block — watch `bsv_broadcaster_sv_relay_connected` instead.
 
@@ -110,10 +112,14 @@ part of this block — watch `bsv_broadcaster_sv_relay_connected` instead.
 }
 ```
 
-`peers` is omitted until the first `sv_peers` read succeeds — a block
-showing only `"enabled": true` means this api-server pod can't read the
-table (a store problem, not a tracker/relay one). When `sv_nodes.enabled` is
-`false` the block is just `{"enabled": false}`.
+The block's shape depends on what the pod can see:
+
+- No store wired: the whole `sv_nodes` block is omitted.
+- `sv_nodes.enabled: false`: the block is just `{"enabled": false}`.
+- Store error: `peers` is omitted until the first `sv_peers` read succeeds
+  (a later failed refresh keeps serving the last counts) — a block showing
+  only `"enabled": true` means this api-server pod can't read the table (a
+  store problem, not a tracker/relay one).
 
 Metrics (all prefixed `bsv_broadcaster_`):
 
@@ -122,7 +128,7 @@ Metrics (all prefixed `bsv_broadcaster_`):
 | `sv_peers{state}` | Tracked SV nodes by crawl state, per `p2p-client` replica — several replicas duplicate some probing, so aggregate with `max by (state)`, not `sum`. |
 | `sv_crawler_probes_total{outcome}` | Tracker probe outcomes: `reachable`, `incompatible`, `failed`. |
 | `sv_relay_connected` | This propagation pod's live outbound SV connections. |
-| `sv_relay_txs_total{outcome}` | Relay events per transaction: `announced`, `served`, `notfound`, `dropped_queue`, `dropped_peer_queue`, `convert_error`, `below_feefilter`, `too_large_for_cache`. |
+| `sv_relay_txs_total{outcome}` | Relay events per transaction: `announced`, `served`, `notfound`, `dropped_queue` (queue full or over its byte cap), `dropped_no_peers` (the pod held no SV connection, so the tx was not queued, converted or cached), `stopped` (relayed while the pool was shutting down — expected on every rollout), `dropped_peer_queue`, `convert_error`, `below_feefilter`, `too_large_for_cache`. |
 | `sv_relay_rejects_total{reason}` | `reject` messages received from SV peers, by reject code. Never affects a transaction's status; does drive the pool's rejects-based rotation (see Troubleshooting). |
 
 Logs: the tracker logs as `sv-tracker`, the relay pool as `sv-relay` —
@@ -138,6 +144,8 @@ filter on the structured log's `logger` field.
 | Connections keep rotating away from one or two peers | Every 10 minutes the pool drops whichever connected peer has accumulated the most `reject`s (see `sv_relay_rejects_total{reason}`) and cools it down for 30 minutes, so the pool drifts toward peers that accept what we relay. Expected behavior, not a bug. |
 | Many `below_feefilter` outcomes | Connected peers' advertised `feefilter` sits above the fee rate of the transactions being relayed. Not an error — those peers simply won't accept anything that cheap. |
 | `dropped_queue` rising | `relay.queue_size` is too small for the sustained accept rate, or `relay.peers` is too few/slow to drain it. Raise `queue_size` first; add peers if announcing itself is the bottleneck. |
+| `dropped_no_peers` rising | The pod has no live SV connection — see the idle-pool row above. Nothing is lost that relay could have delivered; the pool just skips the work. |
+| `stopped` counts after a rollout | Expected: transactions accepted while a propagation pod was shutting down are not relayed. |
 | `dropped_peer_queue` on one peer | That peer is slow to read; its per-connection buffer (fixed, not configurable) is full. Harmless — other peers still get the announcement. |
 
 ## Turning it off

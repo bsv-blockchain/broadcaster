@@ -66,17 +66,23 @@ Owns outbound relay connections.
 - `Relay(txs)` is non-blocking: it enqueues the batch onto a bounded channel
   (`relay.queue_size` batches, default 1000, and at most
   `relay.cache_max_bytes` of queued raw bytes); when full the batch is dropped
-  and counted as `sv_relay_txs_total{outcome="dropped_queue"}`.
-- Puts each tx's standard serialization into a per-pod TTL cache keyed by
-  txid and queues `inv` to each connected peer.
+  and counted as `sv_relay_txs_total{outcome="dropped_queue"}`. With no live
+  connection the batch is dropped up front (`dropped_no_peers`), and again
+  at announce time if every connection went away while it was queued, so no
+  tx is converted or cached that nobody can request. A stopped pool counts
+  its drops as `stopped`.
+- Converts each tx to standard (non-EF) serialization, puts it into a
+  per-pod TTL cache keyed by txid (its own `relay.cache_max_bytes` cap,
+  independent of the queue's) and queues `inv` to each connected peer.
 - `OnGetData` serves `tx` from the cache; misses get `notfound`.
 - `OnReject` logs and counts; never changes status.
 
 ### Propagator hook
 
-After `broadcastBatchToEndpoints` settles, the txs with an accepted outcome
-from at least one Teranode are converted to standard (non-EF) serialization
-and passed, in batch order (parents before children), to `RelayPool.Relay`.
+After `broadcastInChunks` settles, the raw bytes of the txs with an accepted
+outcome from at least one Teranode are passed, in batch order (parents
+before children), to `RelayPool.Relay`, which converts them to standard
+(non-EF) serialization off the hot path.
 The reaper's rebroadcast path calls the same hook. The hot path never waits on
 SV relay.
 
@@ -162,7 +168,7 @@ sv_nodes:
   enabled: true              # default ON
   static_peers: []           # host:port; always tracked, never pruned
   dns_seeds: []              # override; empty = network defaults from go-chaincfg
-  allow_private: false       # ssrfguard rule, same as datahub URLs
+  allow_private: false       # admit private ranges past the addrmgr routability check
   crawler:
     workers: 16
     reprobe_interval_seconds: 1800
@@ -195,7 +201,8 @@ Per network:
   `sv_relay_connected`.
 - Counters: `sv_crawler_probes_total{outcome}`,
   `sv_relay_txs_total{outcome}` (announced, served, notfound, dropped_queue,
-  dropped_peer_queue, convert_error, below_feefilter),
+  dropped_no_peers, stopped, dropped_peer_queue, convert_error,
+  below_feefilter, too_large_for_cache),
   `sv_relay_rejects_total{reason}`.
 - Logs use the shared snake_case `logfields` canon.
 
@@ -206,11 +213,13 @@ Readiness never depends on SV state.
 | Situation | Behaviour |
 |---|---|
 | DNS seed resolution fails | Retry bootstrap after 1 min while the table has nothing usable, else hourly; keep probing known peers |
-| No reachable SV peers | Pool idles; gauge 0; warn log rate-limited to one a minute; propagation unaffected |
+| No reachable SV peers | Pool idles; gauge 0; accepted txs counted as `dropped_no_peers`; while it has no connection and no candidate to dial (no reachable `sv_peers` rows and no static peers, or all cooling down), a warn log rate-limited to one a minute (not on a network with no seeds and no static peers, below); propagation unaffected |
 | Peer disconnects / misbehaves | Replace it and cool the address down (5 min; 30 min when rotated out for rejects) |
 | Relay queue full | Drop; `sv_relay_txs_total{outcome="dropped_queue"}` |
+| Pool stopping (rollout) | Propagation stops first; anything still relayed is dropped as `sv_relay_txs_total{outcome="stopped"}` |
+| Tx bigger than the whole cache | Not announced (it could never be served); `sv_relay_txs_total{outcome="too_large_for_cache"}` |
 | EF → standard conversion fails | Skip that tx; `sv_relay_txs_total{outcome="convert_error"}`; Teranode status unaffected |
-| `p2p-client` not deployed | `sv_peers` empty → pool connects to `static_peers` directly, warns once |
+| `p2p-client` not deployed | `sv_peers` has no reachable rows → pool connects to `static_peers` directly, logging once at info per episode |
 | Unsolicited block data from a peer | Disconnect that peer. The legacy peer decodes a block in memory before any hook runs, so the first one costs memory; the pod's limit should leave headroom. |
 | Network with no SV seeds and no static peers | Tracker and relay pool each log once at info and idle; no recurring warnings. |
 | Egress blocked (8333 / 18333) | Peers go `unreachable`; visible in `/health`. Deployment adds the egress rule in flux. |
