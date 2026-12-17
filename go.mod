@@ -10,6 +10,7 @@ require (
 	github.com/bsv-blockchain/go-chaintracks v1.4.10
 	github.com/bsv-blockchain/go-p2p-message-bus v0.3.6
 	github.com/bsv-blockchain/go-sdk v1.7.12
+	github.com/bsv-blockchain/go-subtree v1.7.1
 	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.7
 	github.com/bsv-blockchain/go-wire v1.5.2
 	github.com/bsv-blockchain/teranode v0.16.1
@@ -43,6 +44,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 	go.uber.org/zap v1.28.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/time v0.16.0
 )
@@ -81,7 +83,6 @@ require (
 	github.com/bsv-blockchain/go-batcher/v2 v2.1.2 // indirect
 	github.com/bsv-blockchain/go-lockfree-queue v1.2.1 // indirect
 	github.com/bsv-blockchain/go-safe-conversion v1.2.1 // indirect
-	github.com/bsv-blockchain/go-subtree v1.7.1 // indirect
 	github.com/bsv-blockchain/go-tx-map v1.5.2 // indirect
 	github.com/btcsuite/go-socks v0.0.0-20170105172521-4720035b7bfd // indirect
 	github.com/bytedance/gopkg v0.1.4 // indirect
@@ -318,7 +319,6 @@ require (
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/exp v0.0.0-20261124000051-d6646c509b6d // indirect
 	golang.org/x/mod v0.43.0 // indirect
-	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/telemetry v0.0.0-20261119160235-508b12de1089 // indirect

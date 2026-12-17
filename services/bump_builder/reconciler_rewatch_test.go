@@ -349,6 +349,8 @@ func newRewatchFixture(t *testing.T, maxDefer int, txids ...string) (store.Store
 	_, _ = st.MarkBlocksOrphaned(ctx, []string{recOrphan}, time.Now())
 	r := newTestReconciler(st, &capturePublisher{}, chain, func(c *config.ReconcilerConfig) { c.MaxDeferAttempts = maxDefer })
 	withMerkleTTLStub(r, merkle)
+	// The txs are in the canonical block; only its BUMP is missing.
+	inCanonical(r, recCanonical, txids...)
 	return st, merkle, r
 }
 

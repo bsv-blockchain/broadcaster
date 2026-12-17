@@ -96,8 +96,12 @@ type Reconciler struct {
 	publisher   events.Publisher
 	chainHeader ChainHeaderReader
 	merkle      merkleservice.Service // nil ⇒ the /reprocess defer path is disabled
-	leaser      store.Leaser          // nil ⇒ single-replica mode, no lease gating
-	holderID    string
+	// contents proves canonical blocks' transaction lists before a revert
+	// (proveAbsentAt). nil ⇒ nothing is ever proven absent, so remaining txs
+	// park rather than revert.
+	contents BlockContentsReader
+	leaser   store.Leaser // nil ⇒ single-replica mode, no lease gating
+	holderID string
 
 	// defers counts how many ticks each orphan has waited for its height's
 	// canonical BUMP. In-memory by design: a restart resets the counts and
@@ -163,6 +167,7 @@ func NewReconciler(
 	chainHeader ChainHeaderReader,
 	merkle merkleservice.Service,
 	leaser store.Leaser,
+	contents BlockContentsReader,
 ) *Reconciler {
 	if !cfg.BumpBuilder.Reconciler.Enabled {
 		logger.Info("anchor reconciler disabled by config")
@@ -180,6 +185,7 @@ func NewReconciler(
 		publisher:     publisher,
 		chainHeader:   chainHeader,
 		merkle:        merkle,
+		contents:      contents,
 		leaser:        leaser,
 		holderID:      fmt.Sprintf("%s-%d", host, os.Getpid()),
 		defers:        make(map[string]int),
@@ -1138,18 +1144,11 @@ func (r *Reconciler) reconcileBlock(ctx context.Context, row *models.BlockProces
 			logfields.BlockHeight(height), zap.Int("txs_unwatched", r.rewatchPending(orphan)))
 	}
 
-	if !canonicalReady && canonicalHash != "" {
-		if r.deferForCanonicalBUMP(ctx, logger, orphan, canonicalHash, true) {
-			metrics.ReconcilerTxsReanchoredTotal.Add(float64(reanchored))
-			return outcomeDeferred
-		}
-	}
-
 	// Deep-reorg neighborhood: txs re-binned into LATER canonical blocks.
 	// Only the txs still anchored to O are candidates; membership is an
-	// O(1) lookup against each neighbor's stored compound BUMP. This runs
-	// regardless of the height-O canonical BUMP so we still re-anchor every
-	// tx we CAN prove before deciding the remainder's fate.
+	// O(1) lookup against each neighbor's stored compound BUMP. It runs
+	// before any defer, park or revert so every tx a stored BUMP can prove
+	// is re-anchored first.
 	if _, err := loadAffected(); err != nil {
 		logger.Warn("failed to read affected txids", zap.Error(err))
 		return outcomeError
@@ -1168,25 +1167,72 @@ func (r *Reconciler) reconcileBlock(ctx context.Context, row *models.BlockProces
 		return outcomeError
 	}
 
-	// Park vs revert for whatever is still anchored to O (issue #282). When
-	// the canonical block's BUMP was NOT available (canonicalReady == false),
-	// we have no proof of where these txs belong — the canonical block simply
-	// hasn't been fetched/rebuilt yet. Reverting them to SEEN_ON_NETWORK
-	// would UN-MINE txs that are almost certainly in that not-yet-fetched
-	// block: a downgrade, not a repair. So by default we PARK the block
-	// instead — leave the txs MINED@O and stamp reconciled_at so it drops out
-	// of the queue (bounded — the defer cap already fired; no infinite retry
-	// and no further /reprocess spam). A later stored/rebuilt canonical BUMP
-	// re-anchors them through the normal mine path (MINED@O → MINED@canonical
-	// is lattice-legal). RevertWhenUnreconcilable restores the old revert-all
-	// fallback as an opt-in.
-	if !canonicalReady && !r.cfg.BumpBuilder.Reconciler.RevertWhenUnreconcilable {
-		return r.parkBlock(ctx, logger, orphan, orphanedAt, height, canonicalHash, reanchored)
+	// What is still anchored to O now has no stored BUMP to vouch for it.
+	// Before any of it is reverted, prove it is in NO canonical block from
+	// O's height up to the neighborhood depth, from the blocks' own contents
+	// (see proveAbsent). A missing or empty canonical BUMP proves nothing:
+	// a canonical block holding none of our txs never gets one, and one
+	// processed while the orphan's registrations had lapsed (or whose
+	// STUMP was dead-lettered) lacks txs it does hold — at O's height or in
+	// a child (testnet 1773592, 2026-12-08: the winner …f58b held none of
+	// the orphan …3cdb's 115k txs, and the park left them MINED@orphan for
+	// good).
+	remaining, err := r.store.GetTxIDsByBlockHash(ctx, orphan)
+	if err != nil {
+		metrics.ReconcilerTxsReanchoredTotal.Add(float64(reanchored))
+		logger.Warn("failed to read the orphan's remaining txids", zap.Error(err))
+		return outcomeError
+	}
+	absent := len(remaining) == 0
+	if !absent {
+		present, proofErr := r.proveAbsentAt(ctx, orphan, remaining, height)
+		switch {
+		case proofErr != nil:
+			logger.Info("could not prove the orphan's remaining txs absent from the canonical chain",
+				logfields.BlockHeight(height), zap.Int("txs_remaining", len(remaining)), zap.Error(proofErr))
+		case len(present) > 0:
+			// Some are mined in a canonical block whose stored BUMP (if any)
+			// lacks them: ask merkle-service to redeliver each such block —
+			// the re-watch is in place, so this time it reports them — and
+			// wait for the rebuilt BUMP to re-anchor them.
+			found := 0
+			for block, ids := range present {
+				found += len(ids)
+				r.requestRebuild(ctx, logger, block)
+			}
+			if r.deferForCanonicalBUMP(ctx, logger, orphan, canonicalHash, false) {
+				metrics.ReconcilerTxsReanchoredTotal.Add(float64(reanchored))
+				logger.Info("orphan's txs are mined in canonical blocks without a BUMP for them; requested redelivery",
+					zap.Int("txs_found", found), zap.Int("blocks", len(present)))
+				return outcomeDeferred
+			}
+			return r.parkBlock(ctx, logger, orphan, orphanedAt, height, canonicalHash, reanchored)
+		default:
+			absent = true
+		}
 	}
 
-	// Revert the remainder: the canonical BUMP WAS available and these txs
-	// are provably in no canonical block (or the operator opted into the
-	// legacy fallback) — SEEN_ON_NETWORK puts them back in flight
+	// Not proven absent: wait for the canonical BUMP (asking merkle-service
+	// for it) while under the defer cap, then PARK (issue #282) — leave the
+	// txs MINED@O and stamp reconciled_at so the block drops out of the
+	// queue. Reverting them to SEEN_ON_NETWORK without proof could UN-MINE
+	// txs that are in a canonical block. A later stored/rebuilt canonical
+	// BUMP re-anchors them through the normal mine path (MINED@O →
+	// MINED@canonical is lattice-legal). RevertWhenUnreconcilable restores
+	// the old revert-all fallback as an opt-in.
+	if !absent {
+		if canonicalHash != "" && r.deferForCanonicalBUMP(ctx, logger, orphan, canonicalHash, !canonicalReady) {
+			metrics.ReconcilerTxsReanchoredTotal.Add(float64(reanchored))
+			return outcomeDeferred
+		}
+		if !r.cfg.BumpBuilder.Reconciler.RevertWhenUnreconcilable {
+			return r.parkBlock(ctx, logger, orphan, orphanedAt, height, canonicalHash, reanchored)
+		}
+	}
+
+	// Revert the remainder: these txs are provably in no canonical block up
+	// to the neighborhood depth (or the operator opted into the legacy
+	// fallback) — SEEN_ON_NETWORK puts them back in flight
 	// (rebroadcast/propagation owns them from here), and the store appends O
 	// to their orphaned-anchor history.
 	// Publish BEFORE the error check. SetStatusByBlockHash returns the rows it
@@ -1945,8 +1991,6 @@ func (r *Reconciler) deferForCanonicalBUMP(ctx context.Context, logger *zap.Logg
 		zap.Int("defer_attempt", r.defers[orphan]),
 	)
 	if !poke {
-		logger.Info("skipping the canonical /reprocess until the orphan's txs are re-watched",
-			zap.String("canonical_block_hash", canonicalHash))
 		return true
 	}
 	r.requestRebuild(ctx, logger, canonicalHash)

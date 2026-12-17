@@ -217,6 +217,10 @@ ALTER TABLE datahub_endpoints ADD COLUMN IF NOT EXISTS mining_fee_bytes         
 ALTER TABLE datahub_endpoints ADD COLUMN IF NOT EXISTS max_tx_size_policy          BIGINT;
 ALTER TABLE datahub_endpoints ADD COLUMN IF NOT EXISTS max_script_size_policy      BIGINT;
 ALTER TABLE datahub_endpoints ADD COLUMN IF NOT EXISTS max_tx_sigops_counts_policy BIGINT;
+-- When the policy columns were last written (store.DatahubEndpoint.PolicySeenAt).
+-- NULL on rows written before it existed: their policy reads as stale until the
+-- peer announces again.
+ALTER TABLE datahub_endpoints ADD COLUMN IF NOT EXISTS policy_seen_at              TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_dh_last_seen ON datahub_endpoints(last_seen);
 CREATE INDEX IF NOT EXISTS idx_dh_network   ON datahub_endpoints(network);
 
