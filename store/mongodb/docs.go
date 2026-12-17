@@ -411,6 +411,10 @@ type endpointPolicyDoc struct {
 	MaxTxSizePolicy         int64 `bson:"max_tx_size_policy"`
 	MaxScriptSizePolicy     int64 `bson:"max_script_size_policy"`
 	MaxTxSigopsCountsPolicy int64 `bson:"max_tx_sigops_counts_policy"`
+	// SeenAt is store.DatahubEndpoint.PolicySeenAt. It lives in the policy
+	// subdocument, so a policy-less write (which leaves the subdocument
+	// alone) leaves it alone too. Absent on policies written before it.
+	SeenAt time.Time `bson:"seen_at,omitempty"`
 }
 
 // endpointPolicyToDoc narrows a validated policy. Callers run
@@ -443,6 +447,7 @@ func (d datahubEndpointDoc) toModel() store.DatahubEndpoint {
 			MaxScriptSizePolicy:     u64(p.MaxScriptSizePolicy),
 			MaxTxSigopsCountsPolicy: u64(p.MaxTxSigopsCountsPolicy),
 		}
+		ep.PolicySeenAt = p.SeenAt
 	}
 	return ep
 }

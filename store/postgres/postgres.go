@@ -2058,8 +2058,9 @@ func (s *Store) UpsertDatahubEndpoint(ctx context.Context, ep store.DatahubEndpo
 INSERT INTO datahub_endpoints (
     url, network, source, last_seen,
     mining_fee_satoshis, mining_fee_bytes,
-    max_tx_size_policy, max_script_size_policy, max_tx_sigops_counts_policy)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    max_tx_size_policy, max_script_size_policy, max_tx_sigops_counts_policy,
+    policy_seen_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 ON CONFLICT (url) DO UPDATE SET
     network = EXCLUDED.network,
     source = EXCLUDED.source,
@@ -2068,9 +2069,11 @@ ON CONFLICT (url) DO UPDATE SET
     mining_fee_bytes = COALESCE(EXCLUDED.mining_fee_bytes, datahub_endpoints.mining_fee_bytes),
     max_tx_size_policy = COALESCE(EXCLUDED.max_tx_size_policy, datahub_endpoints.max_tx_size_policy),
     max_script_size_policy = COALESCE(EXCLUDED.max_script_size_policy, datahub_endpoints.max_script_size_policy),
-    max_tx_sigops_counts_policy = COALESCE(EXCLUDED.max_tx_sigops_counts_policy, datahub_endpoints.max_tx_sigops_counts_policy)`
+    max_tx_sigops_counts_policy = COALESCE(EXCLUDED.max_tx_sigops_counts_policy, datahub_endpoints.max_tx_sigops_counts_policy),
+    policy_seen_at = COALESCE(EXCLUDED.policy_seen_at, datahub_endpoints.policy_seen_at)`
 
 	var sats, byts, maxTx, maxScript, maxSigops *int64
+	var policySeenAt *time.Time
 	if p := ep.Policy; p != nil {
 		if err := p.Validate(); err != nil {
 			return err
@@ -2081,10 +2084,15 @@ ON CONFLICT (url) DO UPDATE SET
 		maxTx = ptrInt64(p.MaxTxSizePolicy)
 		maxScript = ptrInt64(p.MaxScriptSizePolicy)
 		maxSigops = ptrInt64(p.MaxTxSigopsCountsPolicy)
+		seen := ep.LastSeen
+		if seen.IsZero() {
+			seen = time.Now()
+		}
+		policySeenAt = &seen
 	}
 
 	if _, err := s.pool.Exec(ctx, q, ep.URL, ep.Network, ep.Source, ep.LastSeen,
-		sats, byts, maxTx, maxScript, maxSigops); err != nil {
+		sats, byts, maxTx, maxScript, maxSigops, policySeenAt); err != nil {
 		return fmt.Errorf("upsert datahub endpoint %s: %w", ep.URL, err)
 	}
 	return nil
@@ -2124,7 +2132,8 @@ func endpointPolicyFromCols(sats, byts, maxTx, maxScript, maxSigops *int64) *sto
 func (s *Store) ListDatahubEndpoints(ctx context.Context, network string) ([]store.DatahubEndpoint, error) {
 	const q = `SELECT url, network, source, last_seen,
        mining_fee_satoshis, mining_fee_bytes,
-       max_tx_size_policy, max_script_size_policy, max_tx_sigops_counts_policy
+       max_tx_size_policy, max_script_size_policy, max_tx_sigops_counts_policy,
+       policy_seen_at
 FROM datahub_endpoints WHERE network = $1`
 	rows, err := s.pool.Query(ctx, q, network)
 	if err != nil {
@@ -2136,12 +2145,16 @@ FROM datahub_endpoints WHERE network = $1`
 		var (
 			ep                                      store.DatahubEndpoint
 			sats, byts, maxTx, maxScript, maxSigops *int64
+			policySeenAt                            *time.Time
 		)
 		if err := rows.Scan(&ep.URL, &ep.Network, &ep.Source, &ep.LastSeen,
-			&sats, &byts, &maxTx, &maxScript, &maxSigops); err != nil {
+			&sats, &byts, &maxTx, &maxScript, &maxSigops, &policySeenAt); err != nil {
 			return nil, fmt.Errorf("scan datahub endpoint: %w", err)
 		}
 		ep.Policy = endpointPolicyFromCols(sats, byts, maxTx, maxScript, maxSigops)
+		if ep.Policy != nil && policySeenAt != nil {
+			ep.PolicySeenAt = *policySeenAt
+		}
 		out = append(out, ep)
 	}
 	if err := rows.Err(); err != nil {

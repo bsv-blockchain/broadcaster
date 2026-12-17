@@ -268,6 +268,10 @@ type storedEndpointPolicy struct {
 	MaxTxSizePolicy         uint64 `json:"max_tx_size_policy"`
 	MaxScriptSizePolicy     uint64 `json:"max_script_size_policy"`
 	MaxTxSigopsCountsPolicy uint64 `json:"max_tx_sigops_counts_policy"`
+	// SeenUnixNs is store.DatahubEndpoint.PolicySeenAt. It lives on the policy,
+	// so the carry-forward of a policy-less write keeps it with the policy.
+	// Absent (0) on policies written before it existed.
+	SeenUnixNs int64 `json:"seen_at,omitempty"`
 }
 
 type storedPeerPolicy struct {
@@ -2619,6 +2623,10 @@ func (s *Store) UpsertDatahubEndpoint(ctx context.Context, ep store.DatahubEndpo
 			MaxTxSizePolicy:         ep.Policy.MaxTxSizePolicy,
 			MaxScriptSizePolicy:     ep.Policy.MaxScriptSizePolicy,
 			MaxTxSigopsCountsPolicy: ep.Policy.MaxTxSigopsCountsPolicy,
+			SeenUnixNs:              stored.LastSeenUnixNs,
+		}
+		if stored.Policy.SeenUnixNs == 0 {
+			stored.Policy.SeenUnixNs = time.Now().UnixNano()
 		}
 	default:
 		// A write carrying no policy must not erase one already recorded.
@@ -2690,6 +2698,9 @@ func (s *Store) ListDatahubEndpoints(ctx context.Context, network string) ([]sto
 				MaxTxSizePolicy:         p.MaxTxSizePolicy,
 				MaxScriptSizePolicy:     p.MaxScriptSizePolicy,
 				MaxTxSigopsCountsPolicy: p.MaxTxSigopsCountsPolicy,
+			}
+			if p.SeenUnixNs != 0 {
+				ep.PolicySeenAt = time.Unix(0, p.SeenUnixNs)
 			}
 		}
 		if row.LastSeenUnixNs != 0 {

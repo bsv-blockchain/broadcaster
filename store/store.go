@@ -77,6 +77,13 @@ type DatahubEndpoint struct {
 	Source   string // DatahubEndpointSourceConfigured or DatahubEndpointSourceDiscovered
 	Policy   *EndpointPolicy
 	LastSeen time.Time
+	// PolicySeenAt is when Policy was last written: the LastSeen of the last
+	// upsert that carried a policy. A write with no policy (the configured-URL
+	// seed on every process start) advances LastSeen but not this, so it tells
+	// how old the policy itself is. Zero when no policy was ever recorded, or
+	// the policy predates this field; such a policy counts as stale until the
+	// node announces again. Ignored on write: backends derive it.
+	PolicySeenAt time.Time
 }
 
 // EndpointPolicy is the transaction policy a teranode advertised in the

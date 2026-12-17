@@ -584,10 +584,11 @@ func (s *Server) endpointPolicies(ctx context.Context) map[string]*store.Endpoin
 		s.logger.Debug("health endpoint-policy read failed", zap.Error(err))
 		return s.policyByURL
 	}
-	byURL := make(map[string]*store.EndpointPolicy, len(eps))
-	for _, ep := range eps {
+	deduped := dedupEndpointsByURL(eps)
+	byURL := make(map[string]*store.EndpointPolicy, len(deduped))
+	for _, ep := range deduped {
 		if ep.Policy != nil {
-			byURL[normalizeEndpointURL(ep.URL)] = ep.Policy
+			byURL[ep.URL] = ep.Policy
 		}
 	}
 	s.policyByURL = byURL

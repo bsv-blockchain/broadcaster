@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
@@ -25,7 +26,13 @@ func (s *Store) UpsertDatahubEndpoint(ctx context.Context, ep store.DatahubEndpo
 		if err := p.Validate(); err != nil {
 			return err
 		}
-		set = append(set, kv(fPolicy, endpointPolicyToDoc(p)))
+		pd := endpointPolicyToDoc(p)
+		pd.SeenAt = ep.LastSeen
+		if pd.SeenAt.IsZero() {
+			pd.SeenAt = time.Now()
+		}
+		pd.SeenAt = msTrunc(pd.SeenAt)
+		set = append(set, kv(fPolicy, pd))
 	}
 	err := s.withDupKeyRetry(ctx, func(octx context.Context) error {
 		_, err := s.datahubs.UpdateOne(octx, idFilter(ep.URL), doc(kv(opSet, set)), options.UpdateOne().SetUpsert(true))

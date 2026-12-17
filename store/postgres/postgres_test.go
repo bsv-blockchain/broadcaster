@@ -1737,6 +1737,11 @@ func TestDatahubEndpoints_AdvertisedPolicy(t *testing.T) {
 	if !got.LastSeen.Equal(now.Add(time.Hour)) {
 		t.Errorf("last_seen: got %v want %v", got.LastSeen, now.Add(time.Hour))
 	}
+	// ...but the policy's own timestamp does not: the restart heartbeat must
+	// not make a week-old policy look fresh.
+	if !got.PolicySeenAt.Equal(now) {
+		t.Errorf("policy_seen_at: got %v want %v (a policy-less write must not advance it)", got.PolicySeenAt, now)
+	}
 
 	// A write that does carry a policy replaces the old one.
 	updated := policy

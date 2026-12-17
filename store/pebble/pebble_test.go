@@ -1815,3 +1815,35 @@ func BenchmarkIterateStatusesSince_OldHistory(b *testing.B) {
 		})
 	}
 }
+
+// TestDatahubEndpoints_PolicySeenAt: the policy's own timestamp advances only
+// with a write that carries a policy. The configured-URL seed re-upserts every
+// endpoint with no policy on each process start; it must keep the policy and
+// must not make it look fresh.
+func TestDatahubEndpoints_PolicySeenAt(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 4, 24, 12, 0, 0, 0, time.UTC)
+	const url = "https://announced.example"
+	policy := store.EndpointPolicy{MiningFeeSatoshis: 100, MiningFeeBytes: 1000}
+
+	for _, ep := range []store.DatahubEndpoint{
+		{URL: url, Network: ppNetMainnet, Source: store.DatahubEndpointSourceDiscovered, Policy: &policy, LastSeen: now},
+		{URL: url, Network: ppNetMainnet, Source: store.DatahubEndpointSourceConfigured, LastSeen: now.Add(time.Hour)},
+	} {
+		if err := s.UpsertDatahubEndpoint(ctx, ep); err != nil {
+			t.Fatalf("upsert: %v", err)
+		}
+	}
+	out, err := s.ListDatahubEndpoints(ctx, ppNetMainnet)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("list = %+v, %v; want one endpoint", out, err)
+	}
+	got := out[0]
+	if got.Policy == nil || !got.LastSeen.Equal(now.Add(time.Hour)) {
+		t.Fatalf("seed write: policy %+v, last_seen %v; want the policy kept and last_seen advanced", got.Policy, got.LastSeen)
+	}
+	if !got.PolicySeenAt.Equal(now) {
+		t.Errorf("policy_seen_at: got %v want %v (a policy-less write must not advance it)", got.PolicySeenAt, now)
+	}
+}
