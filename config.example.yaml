@@ -461,6 +461,12 @@ bump_builder:
   #   batch_size: 5000         # txids per store write / bulk event
   #   blocks_per_tick: 4       # orphaned blocks reconciled per tick
   #   neighborhood_depth: 6    # heights above an orphan searched for re-binned txs
+  #   # Before reverting an orphan's txs the reconciler proves they are in no
+  #   # canonical block from the orphan's height to neighborhood_depth above,
+  #   # from the blocks' subtrees read from DataHubs and verified against the
+  #   # chaintracks header. A block larger than this cap cannot be proven and
+  #   # its orphan's txs park instead (32 bytes per tx; 0 = 64 MiB).
+  #   absence_max_block_bytes: 67108864
   #   max_defer_attempts: 10   # ticks to wait for a missing canonical BUMP
   #   rewatch_concurrency: 0   # parallel /watch calls re-registering an orphan's txs (0 = propagation.merkle_concurrency)
   #   startup_full_scan: true  # one-off sweep for stale anchors (bounded, see below)

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/block"
+
 	chaintrackslib "github.com/bsv-blockchain/go-chaintracks/chaintracks"
 	sdkchainhash "github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -83,7 +85,7 @@ func headerWithHash(t *testing.T, hashHex string, height uint32) *chaintrackslib
 	if err != nil {
 		t.Fatalf("parse hash %s: %v", hashHex, err)
 	}
-	return &chaintrackslib.BlockHeader{Height: height, Hash: *h}
+	return &chaintrackslib.BlockHeader{Header: &block.Header{}, Height: height, Hash: *h}
 }
 
 const (
