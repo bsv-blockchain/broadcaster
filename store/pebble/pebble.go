@@ -16,6 +16,7 @@
 package pebble
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2241,8 +2242,9 @@ func (s *Store) TokensForTxIDs(ctx context.Context, txids []string) (map[string]
 	return store.TokensForTxIDsViaPerTxID(ctx, txids, s.GetSubmissionsByTxID)
 }
 
-// maxTokenReplayScan bounds how many of a token's submissions this backend
-// will walk for one catchup replay.
+// maxTokenReplayScan bounds how many index entries this backend will walk for
+// one catchup replay: rows changed since the resume point, or, when that is
+// unavailable, the token's submissions. The latter is what needs the bound:
 //
 // Unlike Postgres, Pebble has no index over (callback_token, timestamp_at,
 // txid), so this implementation has to load the token's submission list, do a
@@ -2259,29 +2261,208 @@ func (s *Store) TokensForTxIDs(ctx context.Context, txids []string) (map[string]
 // that causes the OOM happens before such a check could run.
 const maxTokenReplayScan = 250_000
 
+// IterateStatusesByToken serves a reconnect (since set) from the updated-at
+// index, so its cost follows how much changed while the client was away. A
+// fresh connect, a window holding more than maxTokenReplayScan rows or more
+// than the token has submissions, or a failed read walks the token's
+// submissions instead.
 func (s *Store) IterateStatusesByToken(ctx context.Context, callbackToken string, since time.Time, onlyStatuses []models.Status, fn func(*models.TransactionStatus) error) error {
-	subs, err := s.submissionsByIndexBounded(ctx, idxSubTokenPrefix(callbackToken), maxTokenReplayScan)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	only := make(map[models.Status]struct{}, len(onlyStatuses))
 	for _, st := range onlyStatuses {
 		only[st] = struct{}{}
 	}
+	matched, err := s.statusesByTokenSince(ctx, callbackToken, since, only, maxTokenReplayScan)
+	if err != nil { // whatever the reason: the index is a shortcut, not a new way to fail
+		matched, err = s.statusesByTokenSubmissions(ctx, callbackToken, since, only)
+	}
+	if err != nil {
+		return err
+	}
+	for _, st := range matched {
+		if err := fn(st); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// statusesByTokenSince collects the token's statuses strictly after since, in
+// ascending timestamp order, by walking the updated-at index from since.
+//
+// The index and the rows are read from one snapshot. Reading live rows would
+// let a row that advances mid-scan surface with its new timestamp ahead of
+// rows not yet reached, and a client that resumes from that id never gets
+// them. Changes after the snapshot are left to the live stream, which the
+// client joins before its catchup starts. Rows are collected, not streamed, so
+// a slow client cannot pin the snapshot.
+//
+// The index covers every token. When more rows changed than limit, or than the
+// token has submissions, and for a since the index cannot order (zero or
+// pre-epoch), it returns store.ErrReplayUnavailable without having read a row.
+// It also gives up on anything it cannot read or that contradicts the index.
+func (s *Store) statusesByTokenSince(ctx context.Context, callbackToken string, since time.Time, only map[models.Status]struct{}, limit int) ([]*models.TransactionStatus, error) {
+	if !since.After(time.Unix(0, 0)) {
+		return nil, fmt.Errorf("%w: no resume point", store.ErrReplayUnavailable)
+	}
+	snap := s.db.NewSnapshot()
+	defer func() { _ = snap.Close() }()
+
+	iter, err := snap.NewIter(&pebbledb.IterOptions{
+		// One past since: a block's rows share a timestamp, so the resume
+		// point itself can hold thousands of entries.
+		LowerBound: idxTxUpdatedLowerBound(since.Add(time.Nanosecond)),
+		UpperBound: endOfPrefix(idxTxUpdatedPrefix()),
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = iter.Close() }()
+
+	// Step both indexes together, keys only, so finding out which is smaller
+	// costs no more than the smaller one.
+	own, err := snap.NewIter(&pebbledb.IterOptions{
+		LowerBound: idxSubTokenPrefix(callbackToken),
+		UpperBound: endOfPrefix(idxSubTokenPrefix(callbackToken)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = own.Close() }()
+	own.First()
+	walked := 0
+	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if walked++; walked > limit || !own.Valid() {
+			return nil, fmt.Errorf("%w: too many rows changed since the resume point", store.ErrReplayUnavailable)
+		}
+		own.Next()
+	}
+	if err := iter.Error(); err != nil { // First below would clear it
+		return nil, err
+	}
+
+	var matched []*models.TransactionStatus
+	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		st, err := readReplayRow(snap, lastSegment(iter.Key()))
+		if err != nil {
+			return nil, err
+		}
+		if st == nil {
+			continue
+		}
+		// Not after since: the bound above wrapped, on the largest since there is.
+		if !st.Timestamp.After(since) || !bytes.Equal(iter.Key(), idxTxUpdatedKey(st.Timestamp.UnixNano(), st.TxID)) {
+			return nil, fmt.Errorf("%w: index key out of place for tx %s", store.ErrReplayUnavailable, st.TxID)
+		}
+		if len(only) > 0 {
+			if _, ok := only[st.Status]; !ok {
+				continue
+			}
+		}
+		ours, err := submittedWithToken(ctx, snap, st.TxID, callbackToken)
+		if err != nil {
+			return nil, err
+		}
+		if ours {
+			matched = append(matched, st)
+		}
+	}
+	return matched, iter.Error()
+}
+
+// submittedWithToken reports whether any submission of txid carries token.
+func submittedWithToken(ctx context.Context, r pebbledb.Reader, txid, token string) (bool, error) {
+	prefix := idxSubTxIDPrefix(txid)
+	iter, err := r.NewIter(&pebbledb.IterOptions{
+		LowerBound: prefix,
+		UpperBound: endOfPrefix(prefix),
+	})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = iter.Close() }()
+
+	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		v, closer, err := r.Get(subKey(lastSegment(iter.Key())))
+		if errors.Is(err, pebbledb.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		var sub storedSubmission
+		err = json.Unmarshal(v, &sub)
+		_ = closer.Close()
+		if err != nil {
+			return false, err
+		}
+		if sub.CallbackToken == token {
+			return true, nil
+		}
+	}
+	return false, iter.Error()
+}
+
+// readReplayRow decodes only what a catchup frame carries, so a replay never
+// base64-decodes raw_tx or merkle_path. It returns nil when the row is gone.
+func readReplayRow(r pebbledb.Reader, txid string) (*models.TransactionStatus, error) {
+	v, closer, err := r.Get(txKey(txid))
+	if errors.Is(err, pebbledb.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get tx %s: %w", txid, err)
+	}
+	defer func() { _ = closer.Close() }()
+	var row struct {
+		Status          string `json:"status"`
+		BlockHash       string `json:"block_hash,omitempty"`
+		BlockHeight     uint64 `json:"block_height,omitempty"`
+		TimestampUnixNs int64  `json:"ts"`
+	}
+	if err := json.Unmarshal(v, &row); err != nil {
+		return nil, fmt.Errorf("unmarshal tx %s: %w", txid, err)
+	}
+	return storedStatus{
+		TxID:            txid,
+		Status:          row.Status,
+		BlockHash:       row.BlockHash,
+		BlockHeight:     row.BlockHeight,
+		TimestampUnixNs: row.TimestampUnixNs,
+	}.toModel(), nil
+}
+
+// statusesByTokenSubmissions collects the same rows by walking every
+// submission of the token, whatever since is.
+func (s *Store) statusesByTokenSubmissions(ctx context.Context, callbackToken string, since time.Time, only map[models.Status]struct{}) ([]*models.TransactionStatus, error) {
+	subs, err := s.submissionsByIndexBounded(ctx, idxSubTokenPrefix(callbackToken), maxTokenReplayScan)
+	if err != nil {
+		return nil, err
+	}
 	seen := make(map[string]struct{}, len(subs))
-	// Projection only — readStatus without enrichMerklePath, RawTx and
-	// MerklePath stripped. Filter BEFORE collecting so the sort buffer holds
-	// the (small) matching set, not the token's full history.
+	// Filter BEFORE collecting so the sort buffer holds the (small) matching
+	// set, not the token's full history.
 	matched := make([]*models.TransactionStatus, 0, 64)
 	for _, sub := range subs {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if _, dup := seen[sub.TxID]; dup {
 			continue
 		}
 		seen[sub.TxID] = struct{}{}
-		st, rErr := s.readStatus(sub.TxID)
+		st, rErr := readReplayRow(s.db, sub.TxID)
 		if rErr != nil || st == nil {
 			continue
 		}
@@ -2293,21 +2474,10 @@ func (s *Store) IterateStatusesByToken(ctx context.Context, callbackToken string
 				continue
 			}
 		}
-		matched = append(matched, &models.TransactionStatus{
-			TxID:        st.TxID,
-			Status:      st.Status,
-			Timestamp:   st.Timestamp,
-			BlockHash:   st.BlockHash,
-			BlockHeight: st.BlockHeight,
-		})
+		matched = append(matched, st)
 	}
 	sort.Slice(matched, func(i, j int) bool { return matched[i].Timestamp.Before(matched[j].Timestamp) })
-	for _, st := range matched {
-		if err := fn(st); err != nil {
-			return err
-		}
-	}
-	return nil
+	return matched, nil
 }
 
 func (s *Store) submissionsByIndex(ctx context.Context, prefix []byte) ([]*models.Submission, error) {
