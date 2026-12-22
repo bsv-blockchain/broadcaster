@@ -81,23 +81,6 @@ type Deps struct {
 // order they need to be created. The returned cleanup func closes them in
 // reverse order. teranodeClient.Start is wired to ctx, so its background
 // probes terminate when ctx is canceled.
-// partitionPreflight fails startup when a topic the deployment was sized
-// for is missing or too narrow.
-//
-// TopicPropagation is always checked against propagation.partitions.
-// The fan-out topics from kafka.HorizontalScaleTopics are checked against
-// kafka.min_partitions only when that floor is greater than 1. Zero and
-// one are the standalone and single-replica settings and skip that check.
-func partitionPreflight(broker kafka.Broker, cfg *config.Config, logger *zap.Logger) error {
-	if pErr := kafka.CheckMinPartitions(broker, kafka.TopicPropagation, cfg.Propagation.Partitions, logger); pErr != nil {
-		return pErr
-	}
-	if cfg.Kafka.MinPartitions > 1 {
-		return kafka.CheckPartitions(broker, kafka.HorizontalScaleTopics(), cfg.Kafka.MinPartitions, logger)
-	}
-	return nil
-}
-
 func Bootstrap(ctx context.Context, cfg *config.Config, logger *zap.Logger) (*Deps, func(), error) {
 	logger.Info(
 		"starting bsv-broadcaster",
@@ -138,15 +121,8 @@ func Bootstrap(ctx context.Context, cfg *config.Config, logger *zap.Logger) (*De
 	// dispatcher. This knob is a fail-closed assertion, not a placement
 	// control; lowering it does not narrow the producer's hash space.
 	// TopicPropagation is always checked, including at one partition.
-	// kafka.min_partitions, when greater than 1, is the same kind of
-	// fail-closed floor for the fan-out topics (block_processed and
-	// tx_status). A missing topic is an error: the metadata probe does
-	// not create it, and auto-creation on first publish would use the
-	// broker default, which can be narrower than the pod count. Values
-	// of 0 or 1 skip that floor so standalone and single-replica
-	// deployments, including the in-memory broker, are unchanged.
-	// TopicPropagation is not in that list; it has its own knob.
-	// TopicTransaction and the DLQs stay at one partition by design.
+	// kafka.min_partitions is a separate floor for block_processed, checked
+	// only in the modes that consume it; see partitionPreflight.
 	if pErr := partitionPreflight(broker, cfg, logger); pErr != nil {
 		_ = producer.Close()
 		return nil, nil, fmt.Errorf("kafka partition check: %w", pErr)
@@ -385,6 +361,52 @@ func Bootstrap(ctx context.Context, cfg *config.Config, logger *zap.Logger) (*De
 		_ = producer.Close()
 	}
 	return deps, cleanup, nil
+}
+
+// partitionPreflight fails startup when a topic this mode depends on is
+// missing or narrower than the deployment was sized for.
+//
+// TopicPropagation is checked against propagation.partitions in every mode.
+//
+// TopicBlockProcessed is checked against kafka.min_partitions only when that
+// floor is greater than 1 and the mode consumes the topic (see
+// modeConsumesBlockProcessed). A missing topic is an error: the metadata
+// probe does not create it, and auto-creation on first publish would use
+// the broker default, which can be narrower than the bump-builder replica
+// count. Other modes skip the floor, so a cluster where block_processed is
+// missing or narrow takes down only its consumers, not every pod sharing
+// the config. Zero and one are the standalone and single-replica settings
+// and skip the floor in every mode.
+//
+// TopicStatusUpdate is deliberately not floored: every SSE and webhook
+// subscriber joins its own consumer group (events.KafkaPublisher) and reads
+// every partition, so its width does not bound scale-out. TopicTransaction
+// and the DLQs stay at one partition by design.
+func partitionPreflight(broker kafka.Broker, cfg *config.Config, logger *zap.Logger) error {
+	if err := kafka.CheckMinPartitions(broker, kafka.TopicPropagation, cfg.Propagation.Partitions, logger); err != nil {
+		return err
+	}
+	if cfg.Kafka.MinPartitions > 1 && modeConsumesBlockProcessed(cfg.Mode) {
+		return kafka.CheckPartitions(broker, []string{kafka.TopicBlockProcessed}, cfg.Kafka.MinPartitions, logger)
+	}
+	return nil
+}
+
+// modeConsumesBlockProcessed reports whether the configured mode runs a
+// service that reads TopicBlockProcessed through a shared consumer group.
+// Only bump-builder does (group <kafka.consumer_group>-bump-builder), so the
+// topic's partition count caps how many bump-builder replicas do work.
+// api-server publishes to it but never reads it.
+//
+// Keep this list in sync with BuildServices: any new mode that consumes
+// TopicBlockProcessed in a shared group must be added here.
+func modeConsumesBlockProcessed(mode string) bool {
+	switch mode {
+	case "all", "bump-builder":
+		return true
+	default:
+		return false
+	}
 }
 
 // validatorPolicyFromConfig builds the validator.Policy from cfg.Validator.

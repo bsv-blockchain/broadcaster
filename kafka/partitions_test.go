@@ -52,8 +52,9 @@ func (b *stubPartitionBroker) PartitionCount(topic string) (int, error) {
 // pod count. An earlier topic that already meets the floor must not hide
 // a later missing one.
 func TestCheckPartitions_TopicMissing_MinPartitionsGreaterThanOneFails(t *testing.T) {
-	br := &stubPartitionBroker{counts: map[string]int{TopicStatusUpdate: 4}}
-	err := CheckPartitions(br, []string{TopicStatusUpdate, TopicBlockProcessed}, 3, zap.NewNop())
+	const present = "test.present"
+	br := &stubPartitionBroker{counts: map[string]int{present: 4}}
+	err := CheckPartitions(br, []string{present, TopicBlockProcessed}, 3, zap.NewNop())
 	if err == nil {
 		t.Fatal("expected error for missing topic when minPartitions > 1, got nil")
 	}
