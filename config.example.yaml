@@ -59,11 +59,15 @@ kafka:
   # topic_prefix: bsv-broadcaster
   max_retries: 5
   buffer_size: 10000
-  # Floor for <topic_prefix>.block_processed and <topic_prefix>.tx_status.
-  # When greater than 1, startup fails if either topic is missing or has
-  # fewer partitions. The check does not create topics. propagation is
-  # checked separately via propagation.partitions. Leave at 0 for
-  # standalone / single-replica deployments.
+  # Partition floor for <topic_prefix>.block_processed, set to at least the
+  # bump-builder replica count. When greater than 1, bump-builder (and
+  # mode: all) refuses to start if the topic is missing or has fewer
+  # partitions; other modes skip the check. The check does not create the
+  # topic, so create or widen it BEFORE raising this value (see
+  # docs/production-kafka.md, "Upgrading to the block_processed floor").
+  # tx_status is not checked. propagation is checked separately via
+  # propagation.partitions. Leave at 0 for standalone / single-replica
+  # deployments.
   # min_partitions: 0
 
 # Persistence backend. `backend` dispatches construction in storefactory.New;
@@ -199,9 +203,9 @@ p2p:
 # (teratestnet, tstn) have no SV seeds: list static_peers or the tracker idles.
 sv_nodes:
   enabled: true
-  static_peers: []        # host:port; always tracked, never pruned
-  dns_seeds: []           # override the network's default seeds
-  allow_private: false    # admit private/loopback addresses (regtest/labs only)
+  static_peers: [] # host:port; always tracked, never pruned
+  dns_seeds: [] # override the network's default seeds
+  allow_private: false # admit private/loopback addresses (regtest/labs only)
   crawler:
     workers: 16
     reprobe_interval_seconds: 1800
@@ -209,10 +213,10 @@ sv_nodes:
     prune_after_hours: 168
     max_tracked: 5000
   relay:
-    peers: 8              # outbound SV connections per propagation pod; 0 = no relay
-    queue_size: 1000      # accepted-tx batches buffered; full queue drops
+    peers: 8 # outbound SV connections per propagation pod; 0 = no relay
+    queue_size: 1000 # accepted-tx batches buffered; full queue drops
     cache_ttl_seconds: 120
-    cache_max_bytes: 67108864   # caps the queue and the cache each (~2x resident); mind the pod memory limit
+    cache_max_bytes: 67108864 # caps the queue and the cache each (~2x resident); mind the pod memory limit
 
 health:
   port: 8081
@@ -578,14 +582,14 @@ usage:
   max_buckets: 100000
   max_pending_entries: 100000
   shutdown_flush_timeout_ms: 10000
-  network: ""   # network name reported with usage; "" = this deployment's network
+  network: "" # network name reported with usage; "" = this deployment's network
 admin:
   enabled: false
-  host: 127.0.0.1       # kubectl port-forward works with this; set 0.0.0.0 to opt in to in-cluster tooling reaching it directly
-  port: 8090            # never expose through the public ingress
-  token: ""             # BSV_BROADCASTER_ADMIN_TOKEN
+  host: 127.0.0.1 # kubectl port-forward works with this; set 0.0.0.0 to opt in to in-cluster tooling reaching it directly
+  port: 8090 # never expose through the public ingress
+  token: "" # BSV_BROADCASTER_ADMIN_TOKEN
 ratelimit:
-  enabled: false        # requires auth.enabled
+  enabled: false # requires auth.enabled
   lease_fraction: 0.10
   shrink_threshold: 0.80
   key_cache_ttl_ms: 30000
@@ -598,9 +602,9 @@ ratelimit:
     units_per_minute: 50
     max_in_flight: 5
     max_batch: 1
-    retention_days: 30  # 0 = keep forever; see docs/api-keys.md "Data retention per tier"
-    burst_units: 0      # 0 = one minute of burst (units_per_minute); lower it to cap
-                        # what a new client IP can spend at once
+    retention_days: 30 # 0 = keep forever; see docs/api-keys.md "Data retention per tier"
+    burst_units: 0 # 0 = one minute of burst (units_per_minute); lower it to cap
+    # what a new client IP can spend at once
   # free is required whenever ratelimit.enabled: it's the fallback tier for
   # a key whose configured tier is later removed. Tier names must be
   # lowercase and match ^[a-z0-9][a-z0-9_-]*$. A bounded tier
@@ -611,7 +615,7 @@ ratelimit:
   # >= 7) is how long a tier's transaction and submission rows are kept;
   # only the mongodb backend enforces it.
   tiers:
-    free:      { units_per_minute: 50,    max_in_flight: 5,   max_batch: 1,     retention_days: 30 }
-    standard:  { units_per_minute: 3000,  max_in_flight: 20,  max_batch: 100,   retention_days: 90 }
-    high:      { units_per_minute: 30000, max_in_flight: 100, max_batch: 1000,  retention_days: 365 }
-    unlimited: { units_per_minute: 0,     max_in_flight: 500, max_batch: 10000, retention_days: 730 }
+    free: {units_per_minute: 50, max_in_flight: 5, max_batch: 1, retention_days: 30}
+    standard: {units_per_minute: 3000, max_in_flight: 20, max_batch: 100, retention_days: 90}
+    high: {units_per_minute: 30000, max_in_flight: 100, max_batch: 1000, retention_days: 365}
+    unlimited: {units_per_minute: 0, max_in_flight: 500, max_batch: 10000, retention_days: 730}
