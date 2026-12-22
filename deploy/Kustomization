@@ -1,0 +1,31 @@
+# Kustomize entry point for deploy/. `kubectl apply -k deploy/` renders the
+# same resources as `kubectl apply -f deploy/` and rewrites the BSV
+# Broadcaster image through images: below, so pinning an immutable build is
+# opt-in and the plain apply keeps working.
+#
+# The file is named Kustomization, with no extension, on purpose: kubectl
+# apply -f on a directory only reads .yaml, .yml, and .json files, so it skips
+# this file. A kustomization.yaml here would be sent to the API server as a
+# resource and fail the plain apply.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - aerospike.yaml
+  - all.yaml
+  - api-server.yaml
+  - bump-builder.yaml
+  - chaintracks.yaml
+  - kafka.yaml
+  - namespace.yaml
+  - p2p-client.yaml
+  - propagation.yaml
+  - sse.yaml
+  - watchdog.yaml
+images:
+  # newTag: latest matches the plain apply. To pin, set newTag to a vX.Y.Z
+  # release tag or the full commit SHA of a build .github/workflows/build.yml
+  # published (main and v* tags only), or replace it with
+  # digest: sha256:<64 hex>. Check out that release first so the manifests
+  # match the binary.
+  - name: ghcr.io/bsv-blockchain/broadcaster
+    newTag: latest

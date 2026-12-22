@@ -34,10 +34,10 @@ spec:
       terminationGracePeriodSeconds: 45
       containers:
         - name: bsv-broadcaster
-          # Release tag published by .github/workflows/build.yml, so a plain
-          # apply pulls. The :latest tag moves. To pin a commit, use its SHA tag
-          # (main and v* commits only).
-          image: ghcr.io/bsv-blockchain/broadcaster:v0.21.7
+          # :latest is the newest main build, so a plain apply pulls. Pin a
+          # release tag, commit SHA, or digest through the images: entry in
+          # deploy/Kustomization and `kubectl apply -k deploy/`.
+          image: ghcr.io/bsv-blockchain/broadcaster:latest
           args: ["--mode", "all"]
           ports:
             - containerPort: 8080

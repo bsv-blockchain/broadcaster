@@ -12,11 +12,15 @@ The project SHALL provide a Kubernetes Deployment manifest for each service mode
 - **THEN** the container SHALL run with args `["--mode", "<service-mode>"]` matching the deployment's service
 
 ### Requirement: Container image specification
-BSV Broadcaster workload Deployments SHALL use the container image `ghcr.io/bsv-blockchain/broadcaster` with an immutable tag published by `.github/workflows/build.yml`: a `vX.Y.Z` release tag by default, so the manifests apply as shipped. Operators MAY replace it with the full git SHA of a published commit. The mutable `:latest` tag, a placeholder tag, and the foreign `ghcr.io/galt-tr/arcade-refactor` namespace SHALL NOT be used.
+BSV Broadcaster workload Deployments SHALL use the container image `ghcr.io/bsv-blockchain/broadcaster:latest`, which `.github/workflows/build.yml` publishes for each `main` build, so `kubectl apply -f deploy/` works as shipped. Immutable pinning SHALL be opt-in through `deploy/Kustomization`: an extensionless kustomization that lists every `deploy/*.yaml` file and has one `images:` entry for `ghcr.io/bsv-blockchain/broadcaster`, applied with `kubectl apply -k deploy/`. That entry SHALL set `newTag` to `latest`, a `vX.Y.Z` release tag, or a 40-character git SHA that the build workflow published, or set `digest` to `sha256:<64 hex>`. Placeholder tags, a `kustomization.yaml` that `kubectl apply -f` would read, and the foreign `ghcr.io/galt-tr/arcade-refactor` namespace SHALL NOT be used.
 
 #### Scenario: Image reference
 - **WHEN** any BSV Broadcaster workload Deployment manifest is inspected
-- **THEN** the container image SHALL be `ghcr.io/bsv-blockchain/broadcaster:<tag>`, where `<tag>` is a `vX.Y.Z` release tag or a 40-character git SHA that the build workflow published
+- **THEN** the container image SHALL be `ghcr.io/bsv-blockchain/broadcaster:latest`
+
+#### Scenario: Pinned image
+- **WHEN** an operator sets `newTag` or `digest` in the `images:` entry of `deploy/Kustomization` and runs `kubectl apply -k deploy/`
+- **THEN** every BSV Broadcaster workload SHALL run that image, and the rendered resources SHALL otherwise match `kubectl apply -f deploy/`
 
 ### Requirement: Replica count
 All Deployments SHALL specify exactly 1 replica.
