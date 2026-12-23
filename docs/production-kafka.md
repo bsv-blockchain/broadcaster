@@ -1,11 +1,17 @@
 # Production Kafka topics
 
-BSV Broadcaster does **not** create Kafka topics itself — it relies on broker-side
-auto-creation on first publish, which is typically disabled in production
-clusters. One topic also has a hard correctness constraint (`bsv-broadcaster.propagation`
-must have **at least `propagation.partitions`**) that BSV Broadcaster enforces at startup
-with a fail-closed check. This guide lists every topic an operator needs to
-pre-create, with partition, replication, and retention guidance.
+BSV Broadcaster does **not** create Kafka topics itself. Production clusters
+typically disable auto-creation, and the startup checks fail closed instead of
+letting the broker default decide the width. `bsv-broadcaster.propagation` must
+have **at least `propagation.partitions`**. When `kafka.min_partitions` is
+greater than 1, `bsv-broadcaster.block_processed` must already exist with at
+least that many partitions before a bump-builder (or `mode: all`) pod starts;
+other modes do not check it. This guide lists every topic an operator needs to
+pre-create, with partition, replication, and retention guidance. Names below
+use the default `kafka.topic_prefix`. Clusters upgrading from a release that
+did not check `block_processed` should read
+[Upgrading to the `block_processed` floor](#upgrading-to-the-block_processed-floor)
+before raising `kafka.min_partitions`.
 
 This guide assumes a production deployment with `kafka.backend: sarama` pointed
 at an external Kafka cluster. Standalone profiles (`kafka.backend: memory`)
@@ -16,8 +22,8 @@ don't need any of this — see [`getting-started.md`](getting-started.md).
 | Topic                          | Partitions                | Consumer group(s)                  | Purpose                                                              |
 | ------------------------------ | ------------------------- | ---------------------------------- | -------------------------------------------------------------------- |
 | `bsv-broadcaster.propagation`           | **≥ `propagation.partitions`** (default 1) | `<consumer_group>-propagation`     | API server → propagation: txs to broadcast to datahubs.              |
-| `bsv-broadcaster.block_processed`       | ≥ N (N = bump-builder replicas) | `<consumer_group>-bump-builder` | API server → bump-builder: BLOCK_PROCESSED signals from Merkle Service. |
-| `bsv-broadcaster.tx_status`             | ≥ N (N = max concurrent SSE/webhook fan-outs) | ephemeral per-subscriber groups | All services → SSE/webhook: tx status mutations.                     |
+| `bsv-broadcaster.block_processed`       | **≥ N** (N = bump-builder replicas; ≥ `kafka.min_partitions` when > 1) | `<consumer_group>-bump-builder` | API server → bump-builder: BLOCK_PROCESSED signals from Merkle Service. |
+| `bsv-broadcaster.tx_status`             | Any (1 is fine; not checked) | ephemeral per-subscriber groups | All services → SSE/webhook: tx status mutations.                     |
 | `bsv-broadcaster.transaction`           | 1 (currently unused)      | none                               | Defined in `AllTopics()` but retired with `tx_validator`. Create or skip. |
 | `bsv-broadcaster.propagation.dlq`       | 1                         | none (operator-inspected)          | Failed propagation messages after max retries.                       |
 | `bsv-broadcaster.block_processed.dlq`   | 1                         | none (operator-inspected)          | Failed BLOCK_PROCESSED messages after max retries.                   |
@@ -126,19 +132,27 @@ exists for. During it, watch:
 For a zero-race alternative, drain the topic and recreate it at the target
 width before rolling pods.
 
-### `bsv-broadcaster.block_processed` and `bsv-broadcaster.tx_status` — match consumer scale
+### `bsv-broadcaster.block_processed` — match bump-builder scale
 
-These topics fan out to consumer groups, so partition count should be
-**≥ the maximum concurrent consumer pod count**. A topic with fewer
-partitions than consumers in its group leaves some consumers permanently
-idle.
+Every bump-builder replica joins the one shared group
+`<consumer_group>-bump-builder`, so partition count should be
+**≥ the maximum concurrent bump-builder pod count**. A topic with fewer
+partitions than consumers in the group leaves some replicas permanently idle.
 
 Worked example: if you run 4 bump-builder replicas, create
-`bsv-broadcaster.block_processed` with at least 4 partitions. Sizing higher than the
-current pod count is fine and gives headroom to scale out without recreating
-the topic. The same logic applies to `bsv-broadcaster.tx_status`, where each SSE/
-webhook subscriber creates its own ephemeral group — partition count caps
-the per-subscriber parallelism but does not block additional subscribers.
+`bsv-broadcaster.block_processed` with at least 4 partitions and set
+`kafka.min_partitions: 4` so a narrower topic fails bump-builder startup instead
+of silently idling replicas. Sizing higher than the current pod count is fine
+and gives headroom to scale out without recreating the topic.
+
+### `bsv-broadcaster.tx_status` — any width
+
+Each SSE manager and webhook service subscribes with its own ephemeral consumer
+group (see [Consumer-group naming](#consumer-group-naming)), so every pod reads
+every partition. Partition count therefore does not limit how many SSE or
+webhook pods you can run, and a 1-partition `tx_status` is a valid production
+setup. `kafka.min_partitions` does not apply to it, and there is no reason to
+repartition it when scaling SSE or webhook replicas.
 
 ### Dead-letter topics — 1 partition is fine
 
@@ -207,8 +221,9 @@ for t in bsv-broadcaster.propagation.dlq bsv-broadcaster.block_processed.dlq bsv
 done
 ```
 
-Adjust `--partitions 4` for `bsv-broadcaster.block_processed` / `bsv-broadcaster.tx_status` to
-match your consumer-pod headroom.
+Adjust `--partitions 4` for `bsv-broadcaster.block_processed` to at least your
+bump-builder replica count and `kafka.min_partitions`. The width of
+`bsv-broadcaster.tx_status` is not checked; any count works.
 
 ### Using `kafka-topics.sh` (Apache Kafka CLI)
 
@@ -261,17 +276,79 @@ multiple deployments share a Kafka cluster.
 
 ## What BSV Broadcaster checks at startup
 
-- `kafka.CheckMinPartitions(bsv-broadcaster.propagation, propagation.partitions)` — **hard fail** if
-  the topic is missing or has fewer partitions than `propagation.partitions`.
-- `kafka.CheckPartitions(...)` — soft warning path used when
-  `kafka.min_partitions > 1`. Existing topics with fewer partitions cause a
-  startup error; missing topics only log a warning ("will be auto-created
-  on first publish").
+| Check | Topic | Runs in modes | Fails when |
+| ----- | ----- | ------------- | ---------- |
+| `kafka.CheckMinPartitions` | `<prefix>.propagation` | every mode | the topic is missing or has fewer than `propagation.partitions` partitions |
+| `kafka.CheckPartitions` | `<prefix>.block_processed` | `bump-builder`, `all` | `kafka.min_partitions > 1` and the topic is missing or has fewer than `kafka.min_partitions` partitions |
 
-This means a forgotten `bsv-broadcaster.propagation` will fail loudly, but a
-forgotten `bsv-broadcaster.block_processed` will silently auto-create with the
-broker's default partition count on first publish. If your broker has
-`auto.create.topics.enable=false` (recommended for production), forgotten
-topics will instead surface as produce errors at first traffic. Either way,
-pre-creating every topic in the table above is the only way to be sure
-partition counts match your deployment.
+`<prefix>` is `kafka.topic_prefix` (default `bsv-broadcaster`). Both checks are
+**hard fails**: the pod exits before any service starts.
+
+- The `block_processed` floor runs only in the modes that consume the topic.
+  `api-server` publishes to it but never reads it, and `sse`, `webhook`,
+  `propagation`, `p2p-client`, `watchdog` and `chaintracks` never touch it, so
+  those pods start even when `block_processed` is missing or narrow. A bad
+  topic stops BUMP construction, not the whole deployment.
+- `kafka.min_partitions` of 0 or 1 skips the `block_processed` floor in every
+  mode (standalone / single replica). A forgotten topic can then still
+  auto-create on first publish; with `auto.create.topics.enable=false`
+  (recommended for production) it surfaces as a produce error at first traffic
+  instead.
+- The metadata probe sets Sarama `AllowAutoTopicCreation` to false, so neither
+  check creates a missing topic on a broker that would otherwise auto-create it
+  at the default width.
+- `<prefix>.tx_status`, `<prefix>.transaction` and the DLQs are never checked.
+- The in-memory broker never reports a topic as missing; unknown topics there
+  report one partition, so `mode: all` on `kafka.backend: memory` fails the
+  floor when `kafka.min_partitions` is greater than 1. Leave it at 0 or 1 for
+  standalone profiles.
+
+Pre-create every topic in the table at the top of this guide so partition
+counts match the deployment.
+
+## Upgrading to the `block_processed` floor
+
+Releases before this check never inspected `block_processed`, even with
+`kafka.min_partitions > 1`. Many clusters therefore have a `block_processed`
+topic that the broker auto-created on the first `BLOCK_PROCESSED` callback, at
+the broker default width (`num.partitions`, often 1). Some have no topic at
+all, because no block has been processed yet or because auto-creation is
+disabled. If `kafka.min_partitions > 1` is already set in such a cluster, the
+first bump-builder (or `mode: all`) pod on the new release exits with one of:
+
+```text
+kafka partition check: topic bsv-broadcaster.block_processed not found on broker; create it with at least 4 partitions before startup (horizontal scaling): topic not found
+kafka partition check: topic bsv-broadcaster.block_processed has 1 partitions, need at least 4 for horizontal scaling
+```
+
+Other modes keep starting normally. Fix the topic **before** rolling out the
+release (or before raising `kafka.min_partitions`), topic first:
+
+```bash
+# 1. See whether the topic exists and how wide it is.
+rpk topic describe bsv-broadcaster.block_processed
+# or: kafka-topics.sh --bootstrap-server "$BS" --describe --topic bsv-broadcaster.block_processed
+
+# 2a. Missing: create it at least kafka.min_partitions wide
+#     (full flags under "Creating the topics" below).
+rpk topic create bsv-broadcaster.block_processed --partitions 4 --replicas 3
+
+# 2b. Too narrow: add partitions in place. --num is the number to ADD.
+rpk topic add-partitions bsv-broadcaster.block_processed --num 3   # 1 -> 4 total
+# or: kafka-topics.sh --bootstrap-server "$BS" --alter \
+#       --topic bsv-broadcaster.block_processed --partitions 4
+
+# 3. Roll out the release, then scale bump-builder up to at most the
+#    partition count.
+```
+
+If the topic can't be fixed before the rollout, leave `kafka.min_partitions`
+at 0 or 1 for now. That skips the floor, so behavior matches earlier releases.
+Raise the value once the topic is wide enough. If a bump-builder pod does fail
+the check, only BUMP construction stops. The `<consumer_group>-bump-builder`
+group starts from the oldest offset, so `BLOCK_PROCESSED` messages published to
+an existing topic while it is down are consumed once the pod starts again,
+within the topic's retention.
+
+Use the prefix your deployment runs with: clusters that set
+`kafka.topic_prefix: arcade` check `arcade.block_processed`.
