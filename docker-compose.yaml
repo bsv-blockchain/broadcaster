@@ -103,7 +103,7 @@ services:
   # 7 services x max_conns 25 = 175 > the alpine default of 100. The other
   # k8s tuning flags (2GB shared_buffers etc.) are dropped — laptop-sized.
   postgres:
-    image: docker.io/library/postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
+    image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     command: ["-c", "max_connections=500"]
     environment:
       POSTGRES_DB: bsv_broadcaster
@@ -147,7 +147,7 @@ services:
   # merkle-service's own database (never shared with BSV Broadcaster's; postgres:17
   # matches tests/e2e/harness/containers.go).
   merkle-postgres:
-    image: docker.io/library/postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
+    image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     environment:
       POSTGRES_DB: merkle
       POSTGRES_USER: merkle
@@ -175,7 +175,7 @@ services:
   # RFC1918 and merkle-service's SSRF guard would otherwise reject it. BSV Broadcaster
   # forwards callback_url + callback_token per tx registration.
   merkle-service:
-    image: ${MERKLE_IMAGE:-ghcr.io/bsv-blockchain/merkle-service@sha256:1645247946059fc4ee6e29158028a6056478aab7ffb8ffd6fb81f35556b09b00}
+    image: ${MERKLE_IMAGE:-ghcr.io/bsv-blockchain/merkle-service@sha256:8255f0e8d09982a57e53e8f3b9b9e5a454dca65cf080381f21e0635c3e9e348d}
     environment:
       MODE: all-in-one
       LOG_LEVEL: info
