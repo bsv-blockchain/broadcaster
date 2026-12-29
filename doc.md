@@ -174,8 +174,22 @@ A full alerting / dashboarding playbook lives in [`metrics/README.md`](./metrics
 Kubernetes manifests for each service live in [`deploy/`](./deploy/):
 
 - `all.yaml` — single-pod, all services (dev)
-- `api-server.yaml`, `tx-validator.yaml`, `propagation.yaml`, `bump-builder.yaml`, `p2p-client.yaml` — one Deployment per service
+- `api-server.yaml`, `propagation.yaml`, `bump-builder.yaml`, `p2p-client.yaml`, `chaintracks.yaml`, `sse.yaml`, `watchdog.yaml` — one Deployment per service
 - `aerospike.yaml`, `kafka.yaml`, `namespace.yaml` — supporting infra
+- `Kustomization` — lists the files above and holds the opt-in image pin
+
+`kubectl apply -f deploy/` works as shipped. BSV Broadcaster workloads run `ghcr.io/bsv-blockchain/broadcaster:latest`, the newest build of `main`, which matches the manifests on `main`. `:latest` moves, so pin an immutable build for anything long-lived. Edit the `images:` entry in [`deploy/Kustomization`](./deploy/Kustomization) and apply it with `-k`:
+
+```bash
+git checkout v0.23.0          # manifests that match the pinned binary
+# in deploy/Kustomization, set one of:
+#   newTag: v0.23.0                                    (release tag)
+#   newTag: <full 40-character commit SHA>             (any published build)
+#   digest: sha256:<64 hex>                            (instead of newTag)
+kubectl apply -k deploy/
+```
+
+`kubectl apply -k deploy/` renders the same resources as `kubectl apply -f deploy/`, with only the BSV Broadcaster image rewritten. The file has no extension, so `kubectl apply -f` skips it; renaming it `kustomization.yaml` would break the plain apply. The build workflow publishes a SHA tag only for commits on `main` and for `v*` tags, after CI passes; any other commit has no image.
 
 In horizontally-scaled deployments, set `kafka.min_partitions` to at least the replica count of the largest consumer so misconfigured topics surface at startup rather than under live traffic.
 

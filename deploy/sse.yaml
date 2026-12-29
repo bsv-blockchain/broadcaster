@@ -30,6 +30,9 @@ spec:
     spec:
       containers:
         - name: bsv-broadcaster
+          # :latest is the newest main build, so a plain apply pulls. Pin a
+          # release tag, commit SHA, or digest through the images: entry in
+          # deploy/Kustomization and `kubectl apply -k deploy/`.
           image: ghcr.io/bsv-blockchain/broadcaster:latest
           args: ["--mode", "sse"]
           ports:
