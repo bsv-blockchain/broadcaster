@@ -41,11 +41,14 @@ Nothing is written. A 5xx would retry a message this build cannot apply. A
 `SetMinedByTxIDs` failure in `services/bump_builder/builder.go` is not a
 finished block.
 
-- `processed_at` stays unset.
+- `processed_at` stays unset. A stamp from an earlier delivery was already
+  taken off before the mine.
 - `ListStaleBlockProcessingStatus` selects `processed_at IS NULL`, so the
   block stays eligible for the watchdog.
 - The compound BUMP is already stored. The watchdog re-drive takes
-  `tryShortCircuit` and mines again. Rows already MINED are a no-op.
+  `tryShortCircuit` and mines again. The block has no stamp, so nothing
+  proves that its `MINED` events went out: the whole set is published again,
+  including rows that are already `MINED`.
 - `handleMessage` returns nil. The Kafka consumer commits the offset on a
   nil error. Kafka redelivery is not the recovery mechanism. Returning the
   store error would retry and then dead-letter a message that cannot finish
@@ -149,20 +152,29 @@ Duplicate callbacks:
 - `BLOCK_PROCESSED` is processed every time. When a compound BUMP already
   exists, the builder reads the retained STUMP set and diffs its level-0
   hashes against the stored BUMP:
-  - nothing new ⇒ short-circuit: re-mine the stored level-0 set with
-    `onlyChanged=true` (rows already `MINED` against this block are not
-    re-published; a tx registered after the first build still publishes),
-    re-stamp `processed_at`. Outcome `short_circuited`, once per extra
-    service.
+  - nothing new ⇒ short-circuit: re-mine the stored level-0 set and stamp
+    `processed_at` again. Outcome `short_circuited`, once per extra service.
   - new leaves ⇒ rebuild from the full STUMP set, overwrite the BUMP, mine the
-    union with `onlyChanged=true` so only the newly covered txs are
-    published. Outcome `rebuilt`. A rebuild always waits the grace window
+    union. Outcome `rebuilt`. A rebuild always waits the grace window
     first: the expected set names subtree indices, and an index covered by
     the earlier service's variant says nothing about whether the later
     service's own STUMP for it has landed. The rebuilt compound must cover
     every leaf of the stored one; if it would not (only possible if the
     janitor pruned the earlier STUMPs), the stored BUMP is kept and the block
     is deferred.
+
+  `processed_at` is the proof that a block's `MINED` events were published,
+  so it is never left on while the builder mines rows:
+  - stamped block ⇒ the builder takes the stamp off, mines with
+    `onlyChanged=true` (rows already `MINED` against this block are not
+    published again; newly covered txs are), and stamps the block again only
+    after the mine and the publish both succeeded. This includes a block
+    finalized as empty that later gets its first tracked txs.
+  - unstamped block ⇒ an earlier attempt may have mined rows without
+    publishing them, so the whole set is published again. A duplicate event
+    is better than a lost one.
+  - the stamp cannot be read or taken off ⇒ nothing is mined and the message
+    fails, so Kafka retries it.
 
   Residual window: a later service's STUMP that straggles past the grace
   window for an index the earlier service already covered is not detected
@@ -179,9 +191,15 @@ a block's STUMP rows once its `bump_built_at` is older than
 reconciler cleanups still delete immediately.
 
 `processed_at` is still the watchdog's signal. The first service's build
-stamps it. If a later service's `BLOCK_PROCESSED` then defers the block (its
-expected STUMP set is still missing after the grace window, or a rebuild would
-drop leaves), `deferStampedBlock` clears the stamp with the new store method
-`ClearBlockProcessed`, so `ListStaleBlockProcessingStatus` surfaces the block
-and the watchdog's `/reprocess` (fanned out to every merkle-service) re-drives
-it. `ClearBlockProcessed` only unsets `processed_at` and never creates a row.
+stamps it. The builder takes it off with the store method
+`ClearBlockProcessed` in two cases:
+
+- Before it mines rows on a stamped block (see above). The stamp goes back on
+  in the same delivery unless the mine or the publish fails.
+- When a later service's `BLOCK_PROCESSED` defers the block (its expected
+  STUMP set is still missing after the grace window, or a rebuild would drop
+  leaves). `deferStampedBlock` does this, and the stamp stays off.
+
+While the stamp is off, `ListStaleBlockProcessingStatus` surfaces the block and
+the watchdog's `/reprocess` (fanned out to every merkle-service) re-drives it.
+`ClearBlockProcessed` only unsets `processed_at` and never creates a row.
