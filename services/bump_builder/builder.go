@@ -1257,11 +1257,13 @@ func (b *Builder) deferIncompleteBlock(ctx context.Context, logger *zap.Logger, 
 // build already finalized it. With several merkle-services the first
 // service's BLOCK_PROCESSED builds and stamps processed_at; if a later
 // service's delivery then proves incomplete (its expected STUMP set is not
-// satisfied, or a rebuild would drop leaves), or a short-circuit's re-mine or
-// MINED publish does not land, the stamp must come off, or
+// satisfied, or a rebuild would drop leaves), the stamp must come off, or
 // ListStaleBlockProcessingStatus never surfaces the block and the txs only
 // that service tracked stay SEEN_* forever. The watchdog's /reprocess fans
 // out to every merkle-service, so the re-drive carries every variant.
+//
+// The paths that mine rows do not come through here: they take the stamp off
+// themselves before the mine, and withhold it if the mine or publish fails.
 //
 // A store failure is returned, and callers fail the Kafka message on it:
 // committing the message with the old stamp still set would leave the block
