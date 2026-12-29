@@ -66,6 +66,7 @@ type mockStore struct {
 	markBumpBuiltErr  error
 	markProcessedErr  error
 	clearProcessedErr error
+	getBlockProcErr   error
 
 	// Janitor fixtures: tipHeight feeds GetActiveTipBlockHeight; blockProc
 	// feeds ListBlockProcessingStatus. Both default empty so existing tests
@@ -207,6 +208,9 @@ func (m *mockStore) ClearBlockExpectedSubtrees(_ context.Context, blockHash stri
 func (m *mockStore) GetBlockProcessingStatus(_ context.Context, blockHash string) (*models.BlockProcessingStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.getBlockProcErr != nil {
+		return nil, m.getBlockProcErr
+	}
 	for _, r := range m.blockProc {
 		if r.BlockHash == blockHash {
 			cp := *r
