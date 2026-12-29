@@ -1009,15 +1009,47 @@ func TestBuilder_HandleMessage_StampReadFails_MinesNothing(t *testing.T) {
 	}
 }
 
-// If the stamp cannot be taken off, the message fails so Kafka retries
-// rather than committing a stamped block the watchdog will never re-drive.
-func TestBuilder_ShortCircuit_StampedBlockMineFails_ClearFailureFailsMessage(t *testing.T) {
+// The short-circuit takes the stamp off before it mines. If that fails, the
+// message fails so Kafka retries it, and no row is mined while the old stamp
+// is still on.
+func TestBuilder_ShortCircuit_ClearFails_FailsMessageAndMinesNothing(t *testing.T) {
 	ms := stampedShortCircuitFixture(t)
-	ms.setMinedErr = errors.New("store down")
-	ms.clearProcessedErr = errors.New("still down")
+	ms.clearProcessedErr = errors.New("store down")
 	b := &Builder{cfg: &config.Config{}, logger: zap.NewNop(), store: ms, publisher: &recordingPublisher{}}
 	if err := b.handleMessage(context.Background(), makeBlockProcessedMsg(testBlockHash)); err == nil {
 		t.Fatal("a failed ClearBlockProcessed must fail the message")
+	}
+	if ms.setMinedAttempts != 0 {
+		t.Fatalf("SetMinedByTxIDs attempts = %d, want 0 while the stamp is on", ms.setMinedAttempts)
+	}
+}
+
+// The build path takes the stamp off before it writes anything. The block
+// here was finalized as empty and is getting its first tracked txs: if the
+// clear fails, the message fails with no BUMP stored and no row mined.
+func TestBuilder_HandleMessage_BuildClearFails_FailsMessageAndMinesNothing(t *testing.T) {
+	f := newMultiSourceFixture(t)
+	stampedBlock(f.ms, f.blockHash)
+	f.ms.addStump(f.blockHash, 0, f.variantA)
+	f.ms.clearProcessedErr = errors.New("store down")
+
+	before := bumpOutcomeSampleCount(t, "store_failed")
+	if err := f.b.handleMessage(context.Background(), makeBlockProcessedMsg(f.blockHash)); err == nil {
+		t.Fatal("a failed ClearBlockProcessed must fail the message")
+	}
+	if got := bumpOutcomeSampleCount(t, "store_failed"); got != before+1 {
+		t.Fatalf("store_failed samples = %d, want %d", got, before+1)
+	}
+	f.ms.mu.Lock()
+	defer f.ms.mu.Unlock()
+	if f.ms.setMinedAttempts != 0 {
+		t.Fatalf("SetMinedByTxIDs attempts = %d, want 0 while the stamp is on", f.ms.setMinedAttempts)
+	}
+	if len(f.ms.bumps) != 0 {
+		t.Fatal("no BUMP may be stored before the stamp is off")
+	}
+	if f.ms.blockProc[0].ProcessedAt == nil {
+		t.Fatal("the failed clear must leave the stamp on for the retry")
 	}
 }
 
