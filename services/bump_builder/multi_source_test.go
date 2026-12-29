@@ -499,8 +499,8 @@ func coinbaseSlotFixture(t *testing.T) (f *multiSourceFixture, msg func() *kafka
 // With several merkle-services every one of them delivers an identical
 // STUMP for the block, placeholder included. The redelivery must be
 // recognised as carrying nothing new: it must not rebuild, must not flag the
-// real coinbase leaf as dropped, and must not clear processed_at (which
-// hands a finished block back to the watchdog on every block).
+// real coinbase leaf as dropped, and must leave processed_at stamped (or a
+// finished block goes back to the watchdog on every block).
 func TestBuilder_HandleMessage_IdenticalRedelivery_CoinbaseSlot_ShortCircuits(t *testing.T) {
 	f, msg := coinbaseSlotFixture(t)
 	ctx := context.Background()
@@ -532,8 +532,8 @@ func TestBuilder_HandleMessage_IdenticalRedelivery_CoinbaseSlot_ShortCircuits(t 
 	}
 	f.ms.mu.Lock()
 	defer f.ms.mu.Unlock()
-	if len(f.ms.clearedBlocks) != 0 {
-		t.Fatalf("an identical redelivery must not hand the block back to the watchdog, cleared=%v", f.ms.clearedBlocks)
+	if f.ms.blockProc[0].ProcessedAt == nil {
+		t.Fatal("an identical redelivery must not hand the block back to the watchdog")
 	}
 	if string(f.ms.bumps[f.blockHash]) != before {
 		t.Fatal("an identical redelivery must not rewrite the stored BUMP")
@@ -683,6 +683,39 @@ func TestBuilder_HandleMessage_RebuildMineFails_LeavesProcessedAtCleared(t *test
 	}
 	if f.ms.blockProc[0].ProcessedAt != nil {
 		t.Fatal("processed_at must stay cleared while the expanded set is not mined")
+	}
+}
+
+// A block finalized as empty that later gets its first tracked txs must lose
+// the old stamp before they are mined: if the publish then fails, the
+// re-drive has to publish the already-MINED rows.
+func TestBuilder_HandleMessage_EmptyBlockGainsTxs_PublishFailureIsRepublished(t *testing.T) {
+	f := newMultiSourceFixture(t)
+	ctx := context.Background()
+	stampedBlock(f.ms, f.blockHash)
+	f.ms.addStump(f.blockHash, 0, f.variantA)
+	f.b.publisher = &failingBulkPublisher{}
+	if err := f.b.handleMessage(ctx, makeBlockProcessedMsg(f.blockHash)); err != nil {
+		t.Fatalf("build with a failed publish: %v", err)
+	}
+	f.ms.mu.Lock()
+	if len(f.ms.minedCalls) != 1 || f.ms.blockProc[0].ProcessedAt != nil {
+		f.ms.mu.Unlock()
+		t.Fatal("the row must be mined and the old stamp taken off")
+	}
+	f.ms.alreadyMined = map[string]string{f.leaves[0].String(): f.blockHash}
+	f.ms.mu.Unlock()
+
+	f.b.publisher = f.pub
+	if err := f.b.handleMessage(ctx, makeBlockProcessedMsg(f.blockHash)); err != nil {
+		t.Fatalf("re-drive: %v", err)
+	}
+	published := false
+	for _, st := range f.pub.snapshot() {
+		published = published || st.TxID == f.leaves[0].String()
+	}
+	if !published {
+		t.Fatal("the re-drive must publish the already-MINED row")
 	}
 }
 
@@ -915,6 +948,64 @@ func TestBuilder_ShortCircuit_StampedBlockPublishFails_ClearsProcessedAtAndRepub
 	defer ms.mu.Unlock()
 	if ms.blockProc[0].ProcessedAt == nil {
 		t.Fatal("a successful re-drive re-stamps the block")
+	}
+}
+
+// stampCheckPublisher records whether the block was still stamped when its
+// MINED events were about to go out, which is what a crash there would leave.
+type stampCheckPublisher struct {
+	recordingPublisher
+
+	ms      *mockStore
+	stamped bool
+}
+
+func (p *stampCheckPublisher) PublishBulk(ctx context.Context, st *models.TransactionStatus) error {
+	p.ms.mu.Lock()
+	p.stamped = p.stamped || p.ms.blockProc[0].ProcessedAt != nil
+	p.ms.mu.Unlock()
+	return p.recordingPublisher.PublishBulk(ctx, st)
+}
+
+// The stored BUMP can already cover a tx submitted after the build. A crash
+// between its MINED write and the publish must find the block unstamped.
+func TestBuilder_ShortCircuit_StampIsOffWhileMining(t *testing.T) {
+	ms := stampedShortCircuitFixture(t)
+	pub := &stampCheckPublisher{ms: ms}
+	b := &Builder{cfg: &config.Config{}, logger: zap.NewNop(), store: ms, publisher: pub}
+	if err := b.handleMessage(context.Background(), makeBlockProcessedMsg(testBlockHash)); err != nil {
+		t.Fatalf("handleMessage: %v", err)
+	}
+	if len(pub.snapshot()) != 1 {
+		t.Fatal("the newly mined row must be published")
+	}
+	if pub.stamped {
+		t.Error("block was still stamped at the publish")
+	}
+	if ms.blockProc[0].ProcessedAt == nil {
+		t.Error("a completed re-mine must re-stamp the block")
+	}
+}
+
+// Not knowing whether the block is stamped must fail the message before any
+// row is mined, on both the short-circuit and the build path.
+func TestBuilder_HandleMessage_StampReadFails_MinesNothing(t *testing.T) {
+	build := newMultiSourceFixture(t)
+	stampedBlock(build.ms, build.blockHash)
+	build.ms.addStump(build.blockHash, 0, build.variantA)
+	short := stampedShortCircuitFixture(t)
+	for name, b := range map[string]*Builder{
+		"build":         build.b,
+		"short_circuit": {cfg: &config.Config{}, logger: zap.NewNop(), store: short, publisher: &recordingPublisher{}},
+	} {
+		ms := b.store.(*mockStore)
+		ms.getBlockProcErr = errors.New("store down")
+		if err := b.handleMessage(context.Background(), makeBlockProcessedMsg(testBlockHash)); err == nil {
+			t.Errorf("%s: want an error so the message is retried", name)
+		}
+		if ms.setMinedAttempts != 0 {
+			t.Errorf("%s: rows were mined without knowing the stamp", name)
+		}
 	}
 }
 

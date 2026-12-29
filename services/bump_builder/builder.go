@@ -331,7 +331,7 @@ func (b *Builder) handleAnchorDenied(ctx context.Context, logger *zap.Logger, bl
 // is stamped only after the publish, so a stamped block's MINED rows were
 // published, and an unstamped one is republished in full (a duplicate event
 // beats a lost one). The short-circuit passes it too, which is safe because
-// it un-stamps the block when its mine or publish fails (see shortCircuit).
+// it un-stamps the block before it mines (see shortCircuit).
 //
 // That only holds if a failed publish also withholds the stamp, so a
 // PublishBulk failure reports false like a partial store write: the block
@@ -367,11 +367,30 @@ func (r *publishFailureRecorder) PublishBulk(ctx context.Context, template *mode
 
 // blockFinalized reports whether the block's processed_at is stamped, which
 // markMinedAndPublish uses as proof that every row an earlier delivery mined
-// against it was also published. Any read failure answers false: the caller
-// then republishes rather than risk withholding an event that never went out.
-func (b *Builder) blockFinalized(ctx context.Context, blockHash string) bool {
+// against it was also published. A failed read is an error, not an answer:
+// taking the block for unstamped would leave its stamp on while rows are
+// mined, and a publish failure after that would look finalized.
+func (b *Builder) blockFinalized(ctx context.Context, blockHash string) (bool, error) {
 	row, err := b.store.GetBlockProcessingStatus(ctx, blockHash)
-	return err == nil && row != nil && row.ProcessedAt != nil
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading processed_at: %w", err)
+	}
+	return row != nil && row.ProcessedAt != nil, nil
+}
+
+// takeStamp clears the block's processed_at and reports whether it was set.
+func (b *Builder) takeStamp(ctx context.Context, blockHash string) (bool, error) {
+	finalized, err := b.blockFinalized(ctx, blockHash)
+	if err != nil || !finalized {
+		return false, err
+	}
+	if err := b.store.ClearBlockProcessed(ctx, blockHash); err != nil {
+		return false, fmt.Errorf("clearing processed_at before re-mining: %w", err)
+	}
+	return true, nil
 }
 
 // setMinedAndPublish is the shared "mark MINED + fan out" core behind the
@@ -829,7 +848,11 @@ func (b *Builder) handleMessage(ctx context.Context, msg *kafka.Message) error {
 	}
 
 	// Read before anything below writes the block: see markMinedAndPublish.
-	finalized := b.blockFinalized(ctx, blockHash)
+	finalized, err := b.blockFinalized(ctx, blockHash)
+	if err != nil {
+		outcome = buildOutcomeStoreFailed
+		return err
+	}
 
 	// Resolve the STUMP set with completeness-first ordering: STUMPs are read
 	// BEFORE any grace-window wait, so a block whose expected-STUMP set is
@@ -949,8 +972,12 @@ func (b *Builder) handleMessage(ctx context.Context, msg *kafka.Message) error {
 	// the block must stay visible to the watchdog's stale scan: if the mine
 	// below fails or partially lands, or the process dies between the
 	// overwrite and the mine, the newly covered txs have no other way back.
-	// The stamp goes back on below, only once the mine landed.
-	if storedLeaves != nil && finalized {
+	// The stamp goes back on below, only once the mine landed. A stamped
+	// block without a stored BUMP was finalized as empty and is getting its
+	// first tracked txs; it needs the same, or a failed publish would leave
+	// the old stamp on and the re-drive would take the now-MINED rows for
+	// already published.
+	if finalized {
 		if err := b.store.ClearBlockProcessed(ctx, blockHash); err != nil {
 			outcome = buildOutcomeStoreFailed
 			return fmt.Errorf("clearing processed_at before rebuild: %w", err)
@@ -1569,12 +1596,16 @@ func (b *Builder) shortCircuit(ctx context.Context, logger *zap.Logger, blockHas
 		return false, nil
 	}
 	// Rows already MINED against a stamped block are not republished: the
-	// stamp proves their events went out, because a mine or publish failure
-	// below takes it off again (deferStampedBlock) before the next delivery
-	// can read the block as finalized.
+	// stamp proves their events went out. That holds only if the stamp is off
+	// while rows are being mined — the stored BUMP can cover a tx submitted
+	// after the build, as a sibling leaf — so it comes off first and goes
+	// back on below. A failure to take it off fails the message.
 	minedComplete := true
 	if len(txids) > 0 {
-		finalized := b.blockFinalized(ctx, blockHash)
+		finalized, err := b.takeStamp(ctx, blockHash)
+		if err != nil {
+			return true, err
+		}
 		minedComplete = b.markMinedAndPublish(ctx, logger, blockHash, existingHeight, txids, finalized)
 	}
 	// Stamp processed_at on the redelivery too. The typical short-circuit
@@ -1589,13 +1620,6 @@ func (b *Builder) shortCircuit(ctx context.Context, logger *zap.Logger, blockHas
 	// reason the build path does: this IS the recovery path, so retiring the
 	// block from the stale scan while some of its txids are still SEEN_*, or
 	// their MINED events unsent, would strand them.
-	//
-	// Withholding is not enough when an earlier delivery already stamped the
-	// block (every extra merkle-service's BLOCK_PROCESSED lands here): the
-	// stamp would stay, the watchdog would never re-drive the block, and the
-	// next delivery would read it as finalized and filter the now-MINED rows
-	// out of the publish. So take the stamp off; a failure to do that fails
-	// the message so Kafka retries.
 	if minedComplete {
 		b.markBlockProcessed(ctx, logger, blockHash, existingHeight)
 	} else {
@@ -1605,9 +1629,6 @@ func (b *Builder) shortCircuit(ctx context.Context, logger *zap.Logger, blockHas
 			logfields.BlockHeight(existingHeight),
 			zap.Int("requested", len(txids)),
 		)
-		if err := b.deferStampedBlock(ctx, logger, blockHash, "short-circuit mine or publish did not complete"); err != nil {
-			return true, err
-		}
 	}
 	// STUMP rows are left for the janitor (bump_builder.stump_retention_minutes):
 	// a later merkle-service's BLOCK_PROCESSED compares its STUMPs against
