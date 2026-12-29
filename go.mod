@@ -5,10 +5,10 @@ go 1.27.4
 require (
 	github.com/IBM/sarama v1.62.0
 	github.com/aerospike/aerospike-client-go/v8 v8.10.0
-	github.com/bsv-blockchain/go-bt/v2 v2.7.8
+	github.com/bsv-blockchain/go-bt/v2 v2.7.9
 	github.com/bsv-blockchain/go-chaincfg v1.7.3
-	github.com/bsv-blockchain/go-chaintracks v1.4.11
-	github.com/bsv-blockchain/go-p2p-message-bus v0.4.0
+	github.com/bsv-blockchain/go-chaintracks v1.4.12
+	github.com/bsv-blockchain/go-p2p-message-bus v0.4.1
 	github.com/bsv-blockchain/go-sdk v1.7.14
 	github.com/bsv-blockchain/go-subtree v1.7.3
 	github.com/bsv-blockchain/go-teranode-p2p-client v0.3.8
