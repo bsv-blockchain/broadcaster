@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	pebbledb "github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/vfs/errorfs"
 
 	"github.com/bsv-blockchain/broadcaster/config"
 	"github.com/bsv-blockchain/broadcaster/models"
@@ -1307,6 +1313,271 @@ func TestIterateStatusesByToken(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("iteration continued after fn error: %d calls", calls)
+	}
+}
+
+// TestStatusesByTokenSince covers the reconnect path: what it reads is bounded
+// by the window, not by the token's history, and it returns exactly what the
+// submission walk returns.
+func TestStatusesByTokenSince(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	base := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	add := func(txid string, at time.Time, tokens ...string) {
+		t.Helper()
+		if _, _, err := s.GetOrInsertStatus(ctx, &models.TransactionStatus{
+			TxID: txid, Status: models.StatusMined, Timestamp: at, RawTx: []byte{0xde, 0xad},
+		}); err != nil {
+			t.Fatalf("insert %s: %v", txid, err)
+		}
+		for i, token := range tokens {
+			if err := s.InsertSubmission(ctx, &models.Submission{
+				SubmissionID: fmt.Sprintf("%s-%d", txid, i), TxID: txid, CallbackToken: token,
+			}); err != nil {
+				t.Fatalf("insert submission %s: %v", txid, err)
+			}
+		}
+	}
+	for i := 0; i < 20; i++ {
+		add(fmt.Sprintf("old-%02d", i), base.Add(-time.Duration(i)*time.Minute), "tok-1")
+	}
+	block := base.Add(time.Minute)
+	add("cut", base.Add(time.Second), "tok-1") // the resume point itself: not even walked
+	add("tie-a", block, "tok-1")
+	add("other", block, "tok-2")
+	add("none", block)
+	// Several submissions, one frame. They also give tok-1 as many submissions as
+	// there are rows, so that its fallbacks below are not down to the row count.
+	add("tie-b", block, "tok-2", "tok-1", "tok-1", "tok-1")
+	since := base.Add(time.Second)
+
+	ids := func(rows []*models.TransactionStatus) []string {
+		out := make([]string, 0, len(rows))
+		for _, st := range rows {
+			if len(st.RawTx) != 0 {
+				t.Errorf("%s: projection leaked raw tx", st.TxID)
+			}
+			out = append(out, st.TxID)
+		}
+		return out
+	}
+	// The window holds 4 index entries; neither "cut" nor the token's 20 older
+	// rows count.
+	got, err := s.statusesByTokenSince(ctx, "tok-1", since, nil, 4)
+	if err != nil {
+		t.Fatalf("statusesByTokenSince: %v", err)
+	}
+	if want := []string{"tie-a", "tie-b"}; !slices.Equal(ids(got), want) {
+		t.Fatalf("rows = %v, want %v", ids(got), want)
+	}
+	walk, err := s.statusesByTokenSubmissions(ctx, "tok-1", since, nil)
+	if err != nil {
+		t.Fatalf("statusesByTokenSubmissions: %v", err)
+	}
+	walked := ids(walk)
+	sort.Strings(walked) // rows of one block share a timestamp; the walk leaves their order open
+	if !slices.Equal(ids(got), walked) {
+		t.Errorf("index path = %v, submission walk = %v", ids(got), walked)
+	}
+
+	only := map[models.Status]struct{}{models.StatusReceived: {}}
+	if got, err := s.statusesByTokenSince(ctx, "tok-1", since, only, 4); err != nil || len(got) != 0 {
+		t.Errorf("filtered rows = %v, err = %v, want none", ids(got), err)
+	}
+
+	// Past the bound, and without a usable resume point, the caller falls back.
+	for name, tc := range map[string]struct {
+		since time.Time
+		limit int
+	}{"wide window": {since, 3}, "zero": {time.Time{}, 100}, "pre-epoch": {time.Unix(-1, 0), 100}, "largest": {time.Unix(0, math.MaxInt64), 100}} {
+		if got, err := s.statusesByTokenSince(ctx, "tok-1", tc.since, nil, tc.limit); !errors.Is(err, store.ErrReplayUnavailable) || got != nil {
+			t.Errorf("%s: rows = %v, err = %v, want store.ErrReplayUnavailable", name, ids(got), err)
+		}
+	}
+
+	// tok-2 has 2 submissions and 4 rows changed: walking its submissions is
+	// cheaper, and the replay still delivers.
+	if _, err := s.statusesByTokenSince(ctx, "tok-2", since, nil, 4); !errors.Is(err, store.ErrReplayUnavailable) {
+		t.Errorf("small token: err = %v, want store.ErrReplayUnavailable", err)
+	}
+	var small []*models.TransactionStatus
+	if err := s.IterateStatusesByToken(ctx, "tok-2", since, nil, func(st *models.TransactionStatus) error {
+		small = append(small, st)
+		return nil
+	}); err != nil || len(small) != 2 {
+		t.Errorf("small token: rows = %v, err = %v, want other and tie-b", ids(small), err)
+	}
+
+	// raw_tx is never decoded: a row whose raw_tx is not base64 still replays.
+	if err := s.db.Set(txKey("tie-a"), fmt.Appendf(nil, `{"txid":"tie-a","status":"MINED","raw_tx":"!","ts":%d}`, block.UnixNano()), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.statusesByTokenSince(ctx, "tok-1", since, nil, 4); err != nil || len(got) != 2 {
+		t.Errorf("rows = %v, err = %v, want tie-a and tie-b", ids(got), err)
+	}
+
+	// What the index path cannot trust, it leaves to the submission walk: an
+	// index key its row has moved past, and a submission that does not decode.
+	stale := idxTxUpdatedKey(since.Add(time.Second).UnixNano(), "tie-b")
+	if err := s.db.Set(stale, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.statusesByTokenSince(ctx, "tok-1", since, nil, 100); err == nil {
+		t.Errorf("stale index key: rows = %v and no error", ids(got))
+	}
+	if err := errors.Join(s.db.Delete(stale, nil), s.db.Set(subKey("other-0"), []byte("{"), nil)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.statusesByTokenSince(ctx, "tok-1", since, nil, 100); err == nil {
+		t.Errorf("unreadable submission: rows = %v and no error", ids(got))
+	}
+}
+
+// TestSubmittedWithToken_StopsOnCancel pins that a txid with many submissions
+// does not keep a gone client's replay running.
+func TestSubmittedWithToken_StopsOnCancel(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.InsertSubmission(context.Background(), &models.Submission{SubmissionID: "s-1", TxID: "tx-1", CallbackToken: "tok"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := submittedWithToken(ctx, s.db, "tx-1", "tok"); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+}
+
+// hookCtx runs hook on every Err call, which the replay makes while it walks.
+type hookCtx struct {
+	context.Context //nolint:containedctx // the wrapped context is the point of the type
+
+	hook func()
+}
+
+func (c hookCtx) Err() error {
+	c.hook()
+	return c.Context.Err()
+}
+
+// TestStatusesByTokenSince_ReadsOneSnapshot pins that a row advancing while
+// the replay runs is emitted as it was when the replay began. Emitted with its
+// new timestamp it would precede older rows, and a client resuming from that
+// id would never receive them.
+func TestStatusesByTokenSince_ReadsOneSnapshot(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	base := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	for i := 1; i <= 3; i++ {
+		txid := fmt.Sprintf("tx-%d", i)
+		if _, _, err := s.GetOrInsertStatus(ctx, &models.TransactionStatus{
+			TxID: txid, Status: models.StatusReceived, Timestamp: base.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.InsertSubmission(ctx, &models.Submission{SubmissionID: "s-" + txid, TxID: txid, CallbackToken: "tok-1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	advanced := false
+	hooked := hookCtx{Context: ctx, hook: func() {
+		if advanced {
+			return
+		}
+		advanced = true
+		if err := s.UpdateStatus(ctx, &models.TransactionStatus{
+			TxID: "tx-2", Status: models.StatusSeenOnNetwork, Timestamp: base.Add(time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	got, err := s.statusesByTokenSince(hooked, "tok-1", base, nil, 100)
+	if err != nil {
+		t.Fatalf("statusesByTokenSince: %v", err)
+	}
+	if !advanced || len(got) != 3 {
+		t.Fatalf("advanced = %v, rows = %d, want true and 3", advanced, len(got))
+	}
+	for i, st := range got {
+		if want := base.Add(time.Duration(i+1) * time.Second); !st.Timestamp.Equal(want) {
+			t.Errorf("row %d: %s at %v, want %v", i, st.TxID, st.Timestamp, want)
+		}
+	}
+}
+
+// TestTokenReplay_ReadFailure fails each block read in turn: the index path must
+// not lose its bound, and must leave the replay to the submission walk rather
+// than return part of it.
+func TestTokenReplay_ReadFailure(t *testing.T) {
+	ctx := context.Background()
+	mem := vfs.NewMem()
+	open := func(fs vfs.FS) *Store {
+		t.Helper()
+		// One key per block, so that every key costs a read that can fail.
+		db, err := pebbledb.Open("db", &pebbledb.Options{FS: fs, Levels: []pebbledb.LevelOptions{{BlockSize: 1}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &Store{db: db, writeOpts: pebbledb.NoSync}
+	}
+	base := time.Now().Add(-time.Hour)
+	s := open(mem)
+	for i := 1; i <= 3; i++ {
+		txid := fmt.Sprintf("tx-%d", i)
+		if _, _, err := s.GetOrInsertStatus(ctx, &models.TransactionStatus{
+			TxID: txid, Status: models.StatusReceived, Timestamp: base.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.InsertSubmission(ctx, &models.Submission{SubmissionID: "s-" + txid, TxID: txid, CallbackToken: "tok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(s.db.Flush(), s.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, check := range map[string]func(*Store) string{
+		"bound": func(s *Store) string {
+			if got, err := s.statusesByTokenSince(ctx, "tok", base, nil, 1); err == nil {
+				return fmt.Sprintf("%d rows past a bound of 1", len(got))
+			}
+			return ""
+		},
+		"replay": func(s *Store) string {
+			rows := 0
+			err := s.IterateStatusesByToken(ctx, "tok", base, nil, func(*models.TransactionStatus) error {
+				rows++
+				return nil
+			})
+			if err != nil || rows != 3 {
+				return fmt.Sprintf("%d of 3 rows, err = %v", rows, err)
+			}
+			return ""
+		},
+	} {
+		failed := 0
+		for k := int64(1); k <= 40; k++ {
+			var left atomic.Int64 // 0 while the store opens: nothing fails
+			s := open(errorfs.Wrap(mem, errorfs.InjectorFunc(func(op errorfs.Op, _ string) error {
+				if op == errorfs.OpFileReadAt && left.Add(-1) == 0 {
+					return errorfs.ErrInjected
+				}
+				return nil
+			})))
+			left.Store(k)
+			if msg := check(s); msg != "" {
+				t.Errorf("%s, read %d failed: %s", name, k, msg)
+			}
+			if left.Load() <= 0 {
+				failed++
+			}
+			_ = s.Close()
+		}
+		if failed < 3 {
+			t.Errorf("%s: only %d reads failed; the test no longer reaches the walk", name, failed)
+		}
 	}
 }
 
