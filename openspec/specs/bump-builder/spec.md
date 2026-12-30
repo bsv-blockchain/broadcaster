@@ -40,12 +40,20 @@ The BUMP builder SHALL retain a block's STUMP rows for `bump_builder.stump_reten
 With several merkle-services configured every block's `block_processed` arrives once per service. The BUMP builder SHALL process every delivery and SHALL rebuild the compound BUMP only when the retained STUMP set contains level-0 hashes the stored BUMP lacks.
 
 #### Scenario: Redelivery adds nothing
-- **WHEN** a `block_processed` message arrives for a block whose stored BUMP already covers every level-0 hash in the retained STUMPs
-- **THEN** the builder SHALL re-mine the stored BUMP's transactions without publishing `MINED` for rows already mined against that block, re-stamp `processed_at`, and record outcome `short_circuited`
+- **WHEN** a `block_processed` message arrives for a block with `processed_at` set whose stored BUMP already covers every level-0 hash in the retained STUMPs
+- **THEN** the builder SHALL clear `processed_at`, re-mine the stored BUMP's transactions without publishing `MINED` for rows already mined against that block, set `processed_at` again once the mine and the publish succeeded, and record outcome `short_circuited`
 
 #### Scenario: Redelivery adds leaves
-- **WHEN** a `block_processed` message arrives and the retained STUMPs (merged per subtree) cover transactions the stored BUMP does not
-- **THEN** the builder SHALL rebuild the compound from the full STUMP set, overwrite the stored BUMP, publish `MINED` only for the newly covered transactions, and record outcome `rebuilt`
+- **WHEN** a `block_processed` message arrives for a block with `processed_at` set and the retained STUMPs (merged per subtree) cover transactions the stored BUMP does not
+- **THEN** the builder SHALL rebuild the compound from the full STUMP set, clear `processed_at`, overwrite the stored BUMP, publish `MINED` only for the newly covered transactions, set `processed_at` again once the mine and the publish succeeded, and record outcome `rebuilt`
+
+#### Scenario: Redelivery for a block without processed_at
+- **WHEN** a `block_processed` message arrives for a block that has a stored BUMP but no `processed_at`, and the builder mines its transactions
+- **THEN** the builder SHALL publish `MINED` for every transaction it mines, including rows already mined against that block, because their events may never have been published
+
+#### Scenario: processed_at cannot be read or cleared
+- **WHEN** the store fails to read `processed_at`, or to clear it, before the builder mines a block's transactions
+- **THEN** the builder SHALL mine nothing and fail the message so Kafka retries it
 
 #### Scenario: Later delivery is incomplete for an already-finalized block
 - **WHEN** a `block_processed` message for a block with `processed_at` set is deferred (expected STUMPs missing after the grace window, or a rebuild would drop leaves of the stored BUMP)

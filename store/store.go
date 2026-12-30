@@ -556,7 +556,9 @@ type Store interface {
 
 	// ClearBlockProcessed unsets processed_at on an existing row so the block
 	// re-enters ListStaleBlockProcessingStatus and the watchdog re-drives it.
-	// The bump-builder calls it when a later merkle-service's BLOCK_PROCESSED
+	// The bump-builder calls it before it mines rows on a stamped block, so a
+	// crash or failed publish cannot leave the stamp vouching for MINED events
+	// that never went out, and when a later merkle-service's BLOCK_PROCESSED
 	// turns out incomplete for a block an earlier service's build already
 	// finalized. No-op (nil) when the row does not exist; every other column
 	// is left alone.
